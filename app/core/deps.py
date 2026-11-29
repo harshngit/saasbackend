@@ -103,6 +103,41 @@ def has_permission(db: Session, user: User, module: str, action: str) -> bool:
     return bool(perms.get(module, {}).get(action, False))
 
 
+def user_has_any_permission(db: Session, user: User, pairs: tuple[tuple[str, str], ...]) -> bool:
+    """True when the user's role grants any (module, action) in `pairs` (admins always). A
+    legacy account without a role is judged by its legacy role's default matrix."""
+    if any(has_permission(db, user, module, action) for module, action in pairs):
+        return True
+    if not user.role_id:
+        from app.core.permissions import default_role_matrices
+        from app.models.enums import STAFF_ROLE_NAME, UserRole
+        try:
+            legacy = UserRole(user.role) if user.role else None
+        except ValueError:
+            legacy = None
+        matrix = default_role_matrices().get(STAFF_ROLE_NAME.get(legacy, ""), {})
+        return any(matrix.get(module, {}).get(action) for module, action in pairs)
+    return False
+
+
+def require_any_permission(*pairs: tuple[str, str]) -> Callable[[User], User]:
+    """Gate a read-only helper endpoint by any one of several module.action rights."""
+
+    def _guard(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> User:
+        if not user_has_any_permission(db, user, pairs):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have permission to perform this action",
+            )
+        return user
+
+    return _guard
+
+
+# Screens that filter by category / brand / user (GST Summary, Financial Reports, invoices).
+FILTER_OPTION_READERS = (("products", "view"), ("reports", "view"), ("gst", "view"), ("invoices", "view"))
+
+
 def require_permission(module: str, action: str) -> Callable[[User], User]:
     """Gate a module action by the staff user's role permission matrix.
 

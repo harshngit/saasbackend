@@ -4,7 +4,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import require_entitlement, require_permission, require_unlocked_org
+from app.core.deps import FILTER_OPTION_READERS, require_any_permission, require_entitlement, require_permission, require_unlocked_org
+from app.schemas.options import IdNameOption
 from app.models import Brand, Category, SubcategoryVariant, User
 from app.models.category import SUBCATEGORY_NAME_INDEX, TOP_LEVEL_NAME_INDEX
 from app.models.subcategory_variant import name_key
@@ -198,6 +199,25 @@ def list_categories(
     if is_active is not None:
         query = query.filter(Category.is_active == is_active)
     return query.order_by(Category.name).all()
+
+
+@router.get("/options", response_model=list[IdNameOption])
+def category_options(
+    user: User = Depends(require_any_permission(*FILTER_OPTION_READERS)),
+    parent_id: str | None = Query(default=None, description="Only the sub categories of this category"),
+    top_level: bool | None = Query(default=None, description="true: only top-level; false: only sub categories"),
+    db: Session = Depends(get_db),
+) -> list[Category]:
+    """Category picker for report / GST / invoice filters: id and name only. Readable with
+    Products, Reports, GST or Invoices > View."""
+    query = db.query(Category).filter(Category.organization_id == _org_id(user))
+    if parent_id:
+        query = query.filter(Category.parent_id == parent_id)
+    if top_level is True:
+        query = query.filter(Category.parent_id.is_(None))
+    elif top_level is False:
+        query = query.filter(Category.parent_id.is_not(None))
+    return query.order_by(Category.name, Category.id).all()
 
 
 @router.get("/{category_id}", response_model=CategoryOut)

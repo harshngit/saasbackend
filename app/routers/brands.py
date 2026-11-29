@@ -3,7 +3,8 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import require_entitlement, require_permission, require_unlocked_org
+from app.core.deps import FILTER_OPTION_READERS, require_any_permission, require_entitlement, require_permission, require_unlocked_org
+from app.schemas.options import IdNameOption
 from app.models import Brand, User
 from app.models.catalog_hierarchy import BrandCategory
 from app.schemas.brand import (
@@ -100,6 +101,16 @@ def list_brands(
         BrandListItem(**BrandOut.model_validate(brand).model_dump(), categories=categories.get(brand.id, []))
         for brand in brands
     ]
+
+
+@router.get("/options", response_model=list[IdNameOption])
+def brand_options(
+    user: User = Depends(require_any_permission(*FILTER_OPTION_READERS)),
+    db: Session = Depends(get_db),
+) -> list[Brand]:
+    """Brand picker for report / GST / invoice filters: id and name only. Readable with
+    Products, Reports, GST or Invoices > View."""
+    return db.query(Brand).filter(Brand.organization_id == _org_id(user)).order_by(Brand.name, Brand.id).all()
 
 
 @router.get("/{brand_id}", response_model=BrandOut)
