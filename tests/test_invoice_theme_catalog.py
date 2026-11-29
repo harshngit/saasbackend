@@ -131,8 +131,9 @@ def test_catalog_readable_by_invoice_viewers_only_and_org_scoped(db_session: Ses
     assert _client(admin_b).get("/invoice-templates").json()["selected"]["template_variant"] == "gst-3"
 
     assert _client(outsider).get("/invoice-templates").status_code == 403
-    # The admin-only settings endpoints keep their authorization
-    assert _client(viewer).get("/invoice-settings").status_code == 403
+    # Reading the print layout is open to invoice viewers (invoice preview); changing it stays admin-only
+    assert _client(viewer).get("/invoice-settings").status_code == 200
+    assert _client(outsider).get("/invoice-settings").status_code == 403
     assert _client(viewer).patch("/invoice-settings", json={"template_variant": "gst-1"}).status_code == 403
 
 

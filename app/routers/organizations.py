@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.files import delete_replaced_file, normalize_file_url, save_upload
-from app.core.deps import get_current_user, require_system_role
+from app.core.deps import get_current_user, require_any_permission, require_system_role
 from app.core import reference_data as R
 from app.core.reference_data import (
     BANK_NAMES,
@@ -154,10 +154,29 @@ def company_overview(
     )
 
 
+# What an invoice preview / print shows about the firm. Everything else in the company
+# profile (CIN, incorporation, field settings, branches, map pin...) stays Admin only.
+_INVOICE_PRINT_FIELDS = (
+    "id", "name", "legal_name", "gst_number", "pan_number", "address", "registered_address", "city",
+    "state", "country", "pin_code", "phone", "primary_mobile", "email", "website", "logo_url", "signature_url",
+)
+
+
 @router.get("/settings", response_model=CompanySettingsOut)
-def get_company_settings(admin: User = Depends(_ADMIN), db: Session = Depends(get_db)) -> Organization:
-    """Full company profile for the Company Settings page (Admin only)."""
-    return _admin_org(admin, db)
+def get_company_settings(
+    user: User = Depends(require_any_permission(("invoices", "view"))), db: Session = Depends(get_db)
+) -> Organization | CompanySettingsOut:
+    """Full company profile for the Company Settings page (Admin). Anyone else who can view
+    invoices gets only what an invoice preview / print shows (name, address, GST / PAN, contact,
+    logo, signature); every other field is empty for them."""
+    if user.effective_system_role in (SystemRole.ADMIN.value, SystemRole.SUPER_ADMIN.value):
+        return _admin_org(user, db)
+    org = user.organization
+    if org is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No organization")
+    full = CompanySettingsOut.model_validate(org)
+    keep = {k: getattr(full, k) for k in _INVOICE_PRINT_FIELDS}
+    return CompanySettingsOut(business_type=None, financial_year=None, **keep)
 
 
 @router.put("/settings", response_model=CompanySettingsOut)

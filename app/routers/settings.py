@@ -11,7 +11,13 @@ from sqlalchemy.orm import Session
 
 from app.core import workflow
 from app.core.database import get_db
-from app.core.deps import get_current_user, require_entitlement, require_permission, require_system_role
+from app.core.deps import (
+    get_current_user,
+    require_any_permission,
+    require_entitlement,
+    require_permission,
+    require_system_role,
+)
 from app.core.files import delete_replaced_file, save_upload
 from app.models import Organization, StoredFile, SystemRole, User
 from app.schemas.theme import OrganizationThemeOut, OrganizationThemeUpdate
@@ -28,6 +34,8 @@ logger = logging.getLogger("crm.settings")
 router = APIRouter(tags=["settings"])
 
 _ADMIN = require_system_role(SystemRole.ADMIN)
+# Reading what an invoice preview / print needs: anyone who can view invoices (Admins always).
+_INVOICE_READER = require_any_permission(("invoices", "view"))
 
 
 def _org(admin: User) -> Organization:
@@ -61,8 +69,8 @@ def list_invoice_templates(
 ) -> InvoiceTemplateCatalog:
     """Every invoice theme and its stable id, plus which ones this firm has chosen.
 
-    Readable by anyone who can view invoices (unlike /invoice-settings, which is
-    admin-only); changing the choice still goes through PATCH /invoice-settings.
+    Readable by anyone who can view invoices (as is GET /invoice-settings); changing
+    the choice still goes through PATCH /invoice-settings, which is admin-only.
     """
     stored = workflow.invoice_settings(_org(user))
     variant = str(stored.get("template_variant") or "").strip().lower()
@@ -84,11 +92,13 @@ def list_invoice_templates(
 
 @router.get("/invoice-settings", response_model=InvoiceSettings)
 def get_invoice_settings(
-    admin: User = Depends(_ADMIN), db: Session = Depends(get_db)
+    admin: User = Depends(_INVOICE_READER), db: Session = Depends(get_db)
 ) -> InvoiceSettings:
     """The firm's invoice look: template, paper size, branding, which fields to
     print, typography, item table columns, print settings, and the standing terms / footer.
-    One record, used by invoice PDF generation."""
+    One record, used by invoice PDF generation. Print layout only (no keys or secrets):
+    readable by anyone who can view invoices, for the invoice preview; changing it
+    (PATCH) stays Admin only."""
     return InvoiceSettings(**workflow.invoice_settings(_org(admin)))
 
 
@@ -264,17 +274,23 @@ def reset_organization_theme(
 @router.get("/settings/payment-gateway", response_model=PaymentGatewayOut)
 @router.get("/payment-gateway", response_model=PaymentGatewayOut, include_in_schema=False)
 def get_payment_gateway(
-    admin: User = Depends(_ADMIN), db: Session = Depends(get_db)
+    admin: User = Depends(_INVOICE_READER), db: Session = Depends(get_db)
 ) -> PaymentGatewayOut:
     """Return the organization's Razorpay payment gateway configuration.
 
-    Secrets are never exposed.
+    Secrets are never exposed. Admins get the full configuration as before; anyone else who
+    can view invoices (the invoice preview's "pay online" block) gets only whether a gateway
+    is configured / active and its mode: no key id, verification time or webhook URL.
     """
     from app.services import invoice_payment_link_service
 
     org = _org(admin)
     gateway = invoice_payment_link_service.get_gateway(db, org.id)
-    return invoice_payment_link_service.format_gateway_out(gateway, org.id)
+    out = invoice_payment_link_service.format_gateway_out(gateway, org.id)
+    if admin.effective_system_role not in (SystemRole.ADMIN.value, SystemRole.SUPER_ADMIN.value):
+        out = PaymentGatewayOut(is_active=out.is_active, configured=out.configured, mode=out.mode,
+                                key_id=None, verified_at=None, webhook_url=None, required_events=[])
+    return out
 
 
 @router.put("/settings/payment-gateway", response_model=PaymentGatewayOut)

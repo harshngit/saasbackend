@@ -5,7 +5,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.database import commit_or_email_conflict, get_db
-from app.core.deps import get_current_user, require_permission, require_system_role, require_unlocked_org
+from app.core.deps import FILTER_OPTION_READERS, require_any_permission, get_current_user, require_permission, require_system_role, require_unlocked_org
+from app.schemas.options import IdNameOption
 from app.core.files import delete_replaced_file
 from app.core.pagination import paginate
 from app.core.security import hash_password
@@ -399,6 +400,25 @@ def report_my_location(
         label=user.last_location_label,
         updated_at=user.last_location_at,
     )
+
+
+@router.get("/options", response_model=list[IdNameOption])
+def user_options(
+    user: User = Depends(require_any_permission(*FILTER_OPTION_READERS)),
+    db: Session = Depends(get_db),
+) -> list[IdNameOption]:
+    """User picker for report / GST / invoice filters (salesperson, collector, created by...):
+    id and name only -- no email, phone, role or profile. Unlike GET /users (admin-only staff
+    directory). Readable with Products, Reports, GST or Invoices > View; own firm only."""
+    if not user.organization_id:
+        return []
+    rows = (
+        db.query(User.id, User.name)
+        .filter(User.organization_id == user.organization_id)
+        .order_by(User.name, User.id)
+        .all()
+    )
+    return [IdNameOption(id=r.id, name=r.name) for r in rows]
 
 
 @router.get("/{user_id}/overview", response_model=StaffOverviewOut)
