@@ -293,6 +293,24 @@ def _product_in_use(db: Session, product_id: str) -> list[str]:
 
 
 
+DUPLICATE_SKU = "A product with this SKU already exists"
+
+
+def _check_sku_unique(db: Session, org_id: str, sku: str | None, exclude_id: str | None = None) -> None:
+    """SKU is unique per organization: compared trimmed and case-insensitively; an empty /
+    blank SKU is not checked. `exclude_id` lets a product keep its own SKU on update."""
+    from sqlalchemy import func as _f
+    norm = (sku or "").strip().lower()
+    if not norm:
+        return
+    q = db.query(Product.id).filter(Product.organization_id == org_id,
+                                    _f.lower(_f.trim(Product.sku)) == norm)
+    if exclude_id is not None:
+        q = q.filter(Product.id != exclude_id)
+    if q.first() is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=DUPLICATE_SKU)
+
+
 @router.post("", response_model=ProductOut, status_code=status.HTTP_201_CREATED)
 def create_product(
     payload: ProductCreate,
@@ -312,6 +330,7 @@ def create_product(
     catalog_hierarchy_service.validate_product_catalog_hierarchy(
         db, org_id, payload.preferred_supplier_id, payload.brand_id, payload.category_id
     )
+    _check_sku_unique(db, org_id, payload.sku)
     data = payload.model_dump()
     variations = data.pop("variations")
     has_variants = data.pop("has_variants")
@@ -636,6 +655,8 @@ def update_product(
         _validate_category(db, org_id, data["sub_category_id"])
     if "preferred_supplier_id" in data:
         _validate_supplier(db, org_id, data["preferred_supplier_id"])
+    if "sku" in data:
+        _check_sku_unique(db, org_id, data["sku"], exclude_id=product.id)
     if "brand_id" in data:
         _validate_brand(db, org_id, data["brand_id"])
     if "category_id" in data or "sub_category_id" in data:
