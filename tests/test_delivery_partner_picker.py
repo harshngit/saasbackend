@@ -135,8 +135,12 @@ def test_admin_and_delivery_partner_and_zero_permission():
     assert z.status_code == 403 and z.json()["detail"] == "You don't have permission to load delivery partners"
     assert c.get("/users", headers=f["h"]["zero"]).status_code == 403
     assert c.get("/users/assignable", headers=f["h"]["zero"]).status_code == 403
-    # Accountant (no order / delivery create or edit) gets no picker either.
-    assert c.get("/deliveries/partners", headers=f["h"]["acct"]).status_code == 403
+    # Accountant: filters Collections / Day-End approvals by partner -> gets the picker,
+    # same minimal rows, still no staff directory.
+    acct = c.get("/deliveries/partners", headers=f["h"]["acct"])
+    assert acct.status_code == 200 and {x["id"] for x in acct.json()} == {f["ids"]["rider"], f["ids"]["rider2"]}
+    assert all(set(x) == {"id", "name", "is_active", "role"} for x in acct.json())
+    assert c.get("/users", headers=f["h"]["acct"]).status_code == 403
     assert c.get("/deliveries/partners").status_code in (401, 403)  # no token
 
 
@@ -150,3 +154,25 @@ def test_custom_role_with_only_order_create_gets_the_picker():
         db.get(User, f["ids"]["zero"]).role_id = role.id
         db.commit()
     assert c.get("/deliveries/partners", headers=f["h"]["zero"]).status_code == 200
+
+
+@pytest.mark.parametrize("perms,expected", [
+    ({"payments": {"view": True}}, 200),          # Collections (accounts) screen
+    ({"payments": {"create": True}}, 200),        # records collections
+    ({"deliveries": {"view": True}}, 200),        # Collections / Day-End list
+    ({"deliveries": {"approve": True}}, 200),     # Day-End / collection approvals
+    ({"customers": {"view": True}, "products": {"view": True}}, 403),  # unrelated rights only
+    ({}, 403),
+])
+def test_picker_follows_collection_and_day_end_permissions(perms, expected):
+    f = _firm()
+    with SessionLocal() as db:
+        role = Role(organization_id=f["org"], name=f"Custom {uuid.uuid4().hex[:6]}", permissions=perms)
+        db.add(role)
+        db.flush()
+        db.get(User, f["ids"]["zero"]).role_id = role.id
+        db.commit()
+    r = c.get("/deliveries/partners", headers=f["h"]["zero"])
+    assert r.status_code == expected, (perms, r.text)
+    if expected == 403:
+        assert r.json()["detail"] == "You don't have permission to load delivery partners"

@@ -249,9 +249,13 @@ def list_assigned_deliveries(
 
 
 # Who may load the Delivery Partner picker: whoever can place / edit an order (Create Order ->
-# Home Delivery) or create / edit a delivery (assign a partner). Not a staff directory.
+# Home Delivery) or create / edit a delivery (assign a partner), and whoever sees the screens
+# that filter by partner: Collections (require_collections_view: Deliveries or Payments >
+# View / Create) and Day-End approvals (Deliveries > View, approving needs Deliveries >
+# Approve). Not a staff directory.
 _PARTNER_PICKER = (("sales_orders", "create"), ("sales_orders", "edit"), ("deliveries", "create"),
-                   ("deliveries", "edit"))
+                   ("deliveries", "edit"), ("deliveries", "view"), ("deliveries", "approve"),
+                   ("payments", "view"), ("payments", "create"))
 
 
 def require_partner_picker(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> User:
@@ -279,7 +283,8 @@ def list_delivery_partners(
 ) -> list[DeliveryPartnerOption]:
     """Delivery Partner picker (Create Order -> Home Delivery, delivery assignment): active
     delivery partners of the caller's own organization -- id, name, is_active, role only.
-    Needs Sales Orders > Create/Edit or Deliveries > Create/Edit (Admins always)."""
+    Needs Sales Orders > Create/Edit, Deliveries > View/Create/Edit/Approve or Payments >
+    View/Create (Admins always)."""
     org_id = _org_id(user)
     users = (
         db.query(User)
