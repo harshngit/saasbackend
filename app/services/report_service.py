@@ -44,6 +44,7 @@ from app.models import (
     StockReservation,
     Supplier,
     SupplierInvoice,
+    SupplierInvoiceItem,
     SupplierPayment,
     User,
     Vehicle,
@@ -815,6 +816,16 @@ def _purchase(db: Session, org_id: str, df: datetime | None, dt: datetime | None
                 select(PurchaseInvoice.id).where(
                     PurchaseInvoice.organization_id == org_id,
                     PurchaseInvoice.warehouse_id == warehouse_id,
+                )
+            )
+        )
+    if product_id:
+        # Only the invoices with a line for this product. Summary, list and "By Product"
+        # are all built from this set (the product was checked against this firm above).
+        q = q.filter(
+            SupplierInvoice.id.in_(
+                select(SupplierInvoiceItem.supplier_invoice_id).where(
+                    SupplierInvoiceItem.product_id == product_id
                 )
             )
         )
