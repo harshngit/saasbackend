@@ -153,6 +153,9 @@ class InvoiceOut(BaseModel):
     payment_link_url: str | None = None
     payment_link_status: str | None = None
 
+    order_number: str | None = Field(
+        default=None, description="The linked sales order's number (e.g. SO-10001-2026-1253); null without one")
+
     @computed_field(description="What is still owed on this invoice")
     @property
     def outstanding_amount(self) -> float:

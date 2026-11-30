@@ -111,6 +111,15 @@ class Invoice(Base):
         return session.get(Organization, self.organization_id) if session is not None else None
 
     @property
+    def order_number(self) -> str | None:
+        """The linked sales order's number only (same firm), so a reader with Invoices > View
+        can show it without the Orders right. Null when there is no linked order."""
+        order = self.order
+        if order is None or order.organization_id != self.organization_id:
+            return None
+        return order.order_number
+
+    @property
     def customer_gstin(self) -> str | None:
         return self.customer.gst_number if self.customer is not None else None
 

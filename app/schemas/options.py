@@ -8,3 +8,7 @@ class IdNameOption(BaseModel):
 
     id: str
     name: str
+
+
+class ProductOption(IdNameOption):
+    sku: str | None = None
