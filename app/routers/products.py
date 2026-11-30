@@ -7,7 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import require_entitlement, require_permission, require_unlocked_org
+from app.core.deps import PRODUCT_OPTION_READERS, require_any_permission, require_entitlement, require_permission, require_unlocked_org
 from app.core.files import delete_replaced_file, save_upload
 from app.models import (
     Brand,
@@ -27,6 +27,7 @@ from app.models.catalog_hierarchy import SupplierBrand
 from app.models.subcategory_variant import SubcategoryVariant
 from app.schemas.bulk import BulkDelete, BulkDeleteResult
 from app.schemas.inventory import BatchOut, SerialOut
+from app.schemas.options import ProductOption
 
 from app.core.pagination import paginate
 from app.schemas.pagination import PaginatedResponse
@@ -558,6 +559,26 @@ def list_products(
         page_size=page_size,
         total_pages=total_pages,
     )
+
+
+PRODUCT_OPTIONS_MAX = 100
+
+
+@router.get("/options", response_model=list[ProductOption])
+def product_options(
+    user: User = Depends(require_any_permission(*PRODUCT_OPTION_READERS)),
+    search: str | None = Query(default=None, description="matches name or sku, case-insensitive"),
+    page_size: int = Query(default=50, ge=1, description="Default 50; anything above 100 returns 100"),
+    db: Session = Depends(get_db),
+) -> list[Product]:
+    """Product picker for report / invoice filters: id, name and sku only, sorted by name.
+    Includes inactive products. Readable with Products, Reports or Invoices > View."""
+    query = db.query(Product).filter(Product.organization_id == _org_id(user))
+    term = (search or "").strip()
+    if term:
+        like = f"%{term}%"
+        query = query.filter(or_(Product.name.ilike(like), Product.sku.ilike(like)))
+    return query.order_by(Product.name, Product.id).limit(min(page_size, PRODUCT_OPTIONS_MAX)).all()
 
 
 @router.get("/{product_id}", response_model=ProductOut)

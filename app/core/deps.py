@@ -137,6 +137,9 @@ def require_any_permission(*pairs: tuple[str, str]) -> Callable[[User], User]:
 # Screens that filter by category / brand / user (GST Summary, Financial Reports, invoices).
 FILTER_OPTION_READERS = (("products", "view"), ("reports", "view"), ("gst", "view"), ("invoices", "view"))
 
+# Product picker for report / invoice filters.
+PRODUCT_OPTION_READERS = (("products", "view"), ("reports", "view"), ("invoices", "view"))
+
 
 def require_permission(module: str, action: str) -> Callable[[User], User]:
     """Gate a module action by the staff user's role permission matrix.
