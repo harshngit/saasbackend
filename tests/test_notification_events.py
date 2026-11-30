@@ -465,6 +465,7 @@ def test_order_placed_notifies_admins_salesperson_and_team_manager_once(db):
     (nt.EXPENSE_READY_FOR_REIMBURSEMENT, {}, True),
     (nt.EXPENSE_CREATED, {}, False),
     (nt.LEAVE_STATUS_CHANGED, {"status": "approved"}, True),
+    (nt.LEAVE_CREATED, {}, False),
     (nt.PAYMENT_RECEIVED, {}, False),
     (nt.STOCK_ALERT, {"status": "out_of_stock"}, True),
     (nt.STOCK_ALERT, {"status": "low_stock"}, False),
@@ -480,6 +481,7 @@ def test_should_push_allowlist(event, data, expected):
 def test_every_event_has_a_push_decision():
     # A new event must be added to the allowlist on purpose (or stay in-app only on purpose).
     in_app_only = {nt.ORDER_STATUS_CHANGED, nt.FOLLOW_UP_OVERDUE, nt.PAYMENT_RECEIVED, nt.EXPENSE_CREATED,
+                   nt.LEAVE_CREATED,  # like expense_created: a new request is in-app only
                    nt.DAY_END_SUBMITTED,
                    # Support tickets: in-app only by decision (D11), never pushed.
                    nt.TICKET_CREATED, nt.TICKET_REPLIED_BY_PLATFORM, nt.TICKET_REPLIED_BY_CUSTOMER,
@@ -907,3 +909,111 @@ def test_notifications_dedupe_migration_up_and_down(tmp_path):
     run(migration.downgrade)
     assert migration._INDEX not in {i["name"] for i in sa.inspect(mig_engine).get_indexes("notifications")}
     mig_engine.dispose()
+
+
+# ------------------------------------------------------------------ leave / expense requests
+
+_LEAVE = {"leave_type": "casual", "start_date": "2026-12-10", "end_date": "2026-12-11", "reason": "QA-TEST"}
+
+
+def _unread(user: User) -> int:
+    res = _client(user).get("/notifications/unread-count")
+    assert res.status_code == 200, res.text
+    return res.json()["unread"]
+
+
+def test_leave_request_notifies_admins_once(db):
+    f, other = _firm(db), _firm(db)
+    before = {u.id: _unread(u) for u in (f.admin, f.admin2, f.accountant, f.partner, f.sales, other.admin)}
+    res = _client(f.sales).post("/leaves", json=_LEAVE)
+    assert res.status_code == 201, res.text
+    leave_id = res.json()["id"]
+    assert res.json()["status"] == "pending"
+
+    rows = [n for n in _all_for_org(db, f.id) if n.data["event"] == nt.LEAVE_CREATED]
+    assert {n.user_id for n in rows} == {f.admin.id, f.admin2.id}          # admins only, once each
+    n = rows[0]
+    assert n.title == "New leave request" and n.type == "leave" and n.organization_id == f.id
+    assert n.body == "Rahul Sales submitted a leave request. Casual leave, 2026-12-10 to 2026-12-11."
+    assert n.data == {"event": "leave_created", "leave_id": leave_id, "actor_id": f.sales.id}
+    assert n.is_read is False and n.link == f"/leaves/{leave_id}"
+    assert _unread(f.admin) == before[f.admin.id] + 1 and _unread(f.admin2) == before[f.admin2.id] + 1
+    for u in (f.accountant, f.partner, f.sales, other.admin):                # nobody else, no other firm
+        assert _unread(u) == before[u.id], u.name
+    assert [x for x in _all_for_org(db, other.id) if x.data and x.data.get("event") == nt.LEAVE_CREATED] == []
+
+    listed = _client(f.admin).get("/notifications", params={"page_size": 100}).json()["items"]
+    [item] = [x for x in listed if (x.get("data") or {}).get("leave_id") == leave_id]
+    assert item["entity_type"] == "leave" and item["action_url"] == f"/leaves/{leave_id}"
+
+    # Re-sending the notification for the same leave creates nothing (dedupe).
+    leave = db.get(__import__("app.models", fromlist=["Leave"]).Leave, leave_id)
+    assert notification_service.notify_leave_submitted(db, leave, f.sales) == []
+    db.rollback()
+    # The decision notification still works as before.
+    assert _client(f.admin).patch(f"/leaves/{leave_id}/approve").status_code == 200
+    [decided] = _inbox(db, f.sales, nt.LEAVE_STATUS_CHANGED)
+    assert decided.data == {"event": "leave_status_changed", "leave_id": leave_id, "status": "approved"}
+
+
+def test_leave_request_custom_approver_role_and_failed_create(db):
+    f = _firm(db)
+    approver_role = Role(organization_id=f.id, name=f"Leave Approver {uuid.uuid4().hex[:4]}",
+                         permissions={"leaves": {"view": True, "approve": True}})
+    db.add(approver_role)
+    db.commit()
+    approver = _person(db, f.id, system_role="staff", role="sales_officer", role_id=approver_role.id,
+                       name="Team Lead")
+    res = _client(f.sales).post("/leaves", json=_LEAVE)
+    assert res.status_code == 201, res.text
+    got = {n.user_id for n in _all_for_org(db, f.id) if n.data["event"] == nt.LEAVE_CREATED}
+    assert got == {f.admin.id, f.admin2.id, approver.id}
+
+    count = len(_all_for_org(db, f.id))
+    bad = _client(f.sales).post("/leaves", json={**_LEAVE, "start_date": "2026-12-12", "end_date": "2026-12-01"})
+    assert bad.status_code == 422
+    assert len(_all_for_org(db, f.id)) == count                              # failed create: nothing
+
+
+def test_leave_notification_rolls_back_with_the_leave(db, monkeypatch):
+    f = _firm(db)
+    from app.routers import leaves as leaves_router
+
+    def boom(*a, **k):
+        raise RuntimeError("commit failed")
+
+    real = leaves_router.notification_service.notify_leave_submitted
+
+    def notify_then_fail(session, leave, user):
+        real(session, leave, user)
+        session.commit = boom                       # the request's commit fails after the notify
+    monkeypatch.setattr(leaves_router.notification_service, "notify_leave_submitted", notify_then_fail)
+    client = TestClient(app, raise_server_exceptions=False)
+    client.headers = _client(f.sales).headers
+    assert client.post("/leaves", json=_LEAVE).status_code == 500
+    db.expire_all()
+    assert [n for n in _all_for_org(db, f.id) if n.data and n.data.get("event") == nt.LEAVE_CREATED] == []
+    from app.models import Leave
+    assert db.query(Leave).filter(Leave.organization_id == f.id).count() == 0
+
+
+def test_expense_request_notifies_admins_with_employee_name(db):
+    f, other = _firm(db), _firm(db)
+    before = {u.id: _unread(u) for u in (f.admin, f.accountant, f.partner, other.admin)}
+    expense_id = _submit_expense(f)
+    rows = [n for n in _all_for_org(db, f.id) if n.data["event"] == nt.EXPENSE_CREATED]
+    assert sorted(n.user_id for n in rows) == sorted([f.admin.id, f.admin2.id])   # once each
+    n = rows[0]
+    assert n.title == "New expense submitted" and n.type == "expense" and n.organization_id == f.id
+    assert n.body == "Rahul Sales submitted an expense request. Travel: Rs 1,200.00"
+    assert n.data == {"event": "expense_created", "expense_id": expense_id} and n.is_read is False
+    assert _unread(f.admin) == before[f.admin.id] + 1
+    for u in (f.accountant, f.partner, other.admin):
+        assert _unread(u) == before[u.id], u.name
+    listed = _client(f.admin).get("/notifications", params={"page_size": 100}).json()["items"]
+    [item] = [x for x in listed if (x.get("data") or {}).get("expense_id") == expense_id]
+    assert item["entity_type"] == "expense" and item["action_url"] == f"/expenses/{expense_id}"
+    # A failed create (invalid amount) notifies nobody.
+    count = len(_all_for_org(db, f.id))
+    assert _client(f.sales).post("/expenses", json={"category": "Travel", "amount": -5}).status_code == 422
+    assert len(_all_for_org(db, f.id)) == count

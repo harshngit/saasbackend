@@ -219,6 +219,26 @@ def _money(amount) -> str:  # noqa: ANN001
     return f"₹{float(amount or 0):,.2f}"
 
 
+# ------------------------------------------------------------------ leave / expense requests
+
+
+def notify_leave_submitted(db: Session, leave, employee: User) -> list[Notification]:  # noqa: ANN001
+    """A new pending leave request goes to the people who can approve it: the org admins and
+    staff whose role grants leaves:approve -- never the employee, never another firm. Once
+    per leave and recipient. Same transaction as the leave, so a rollback drops both."""
+    org_id = leave.organization_id
+    approvers = org_admins(db, org_id) + staff_with_permission(db, org_id, "leaves", "approve")
+    leave_type = (leave.leave_type or "").replace("_", " ")
+    days = f"{leave.start_date} to {leave.end_date}" if leave.end_date != leave.start_date else f"{leave.start_date}"
+    return notify_users(
+        db, approvers, "New leave request",
+        f"{employee.name} submitted a leave request. {leave_type.capitalize()} leave, {days}.",
+        link=f"/leaves/{leave.id}", organization_id=org_id,
+        data=nt.build_data(nt.LEAVE_CREATED, leave_id=leave.id),
+        exclude_user_ids=[employee.id], actor_id=employee.id, dedupe_key=f"leave:{leave.id}:submitted",
+    )
+
+
 # ------------------------------------------------------------------ orders
 
 # Order statuses worth a notification. Intermediate steps (processing, picking, ready, ...)

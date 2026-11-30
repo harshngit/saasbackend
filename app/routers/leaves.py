@@ -97,6 +97,8 @@ def create_leave(
         status="pending",
     )
     db.add(leave)
+    db.flush()
+    notification_service.notify_leave_submitted(db, leave, user)
     db.commit()
     db.refresh(leave)
     return leave

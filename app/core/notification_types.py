@@ -21,6 +21,7 @@ PAYMENT_RECEIVED = "payment_received"
 EXPENSE_CREATED = "expense_created"
 EXPENSE_CLARIFICATION_REQUESTED = "expense_clarification_requested"
 LEAVE_STATUS_CHANGED = "leave_status_changed"
+LEAVE_CREATED = "leave_created"
 # Sales officer
 LEAD_ASSIGNED = "lead_assigned"
 FOLLOW_UP_DUE = "follow_up_due"
@@ -56,6 +57,7 @@ EVENT_CATEGORY: dict[str, str] = {
     EXPENSE_CREATED: "expense",
     EXPENSE_CLARIFICATION_REQUESTED: "expense",
     LEAVE_STATUS_CHANGED: "leave",
+    LEAVE_CREATED: "leave",
     LEAD_ASSIGNED: "lead",
     FOLLOW_UP_DUE: "follow_up",
     FOLLOW_UP_OVERDUE: "follow_up",
@@ -95,6 +97,7 @@ EVENT_DATA_KEYS: dict[str, tuple[str, ...]] = {
     EXPENSE_CREATED: ("expense_id",),
     EXPENSE_CLARIFICATION_REQUESTED: ("expense_id",),
     LEAVE_STATUS_CHANGED: ("leave_id", "status"),
+    LEAVE_CREATED: ("leave_id",),
     LEAD_ASSIGNED: ("lead_id",),
     FOLLOW_UP_DUE: ("follow_up_id", "lead_id", "customer_id"),
     FOLLOW_UP_OVERDUE: ("follow_up_id", "lead_id", "customer_id"),
@@ -135,6 +138,7 @@ _ENTITY: dict[str, tuple[str, str, str]] = {
     EXPENSE_STATUS_CHANGED: ("expense", "expense_id", "/expenses/{id}"),
     EXPENSE_READY_FOR_REIMBURSEMENT: ("expense", "expense_id", "/expenses/{id}"),
     LEAVE_STATUS_CHANGED: ("leave", "leave_id", "/leaves/{id}"),
+    LEAVE_CREATED: ("leave", "leave_id", "/leaves/{id}"),
     LEAD_ASSIGNED: ("lead", "lead_id", "/leads/{id}"),
     FOLLOW_UP_DUE: ("follow_up", "follow_up_id", "/follow-ups/{id}"),
     FOLLOW_UP_OVERDUE: ("follow_up", "follow_up_id", "/follow-ups/{id}"),
