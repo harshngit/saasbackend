@@ -1,7 +1,8 @@
 from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy import update as sa_update
 from sqlalchemy.orm import Session
 
 from app.core import scoping
@@ -10,6 +11,7 @@ from app.core.deps import require_entitlement, require_permission, require_unloc
 from app.core.sorting import apply_sorting
 from app.models import (
     Delivery,
+    DeliveryItem,
     Product,
     ProductVariant,
     StockMovement,
@@ -26,6 +28,7 @@ from app.services import day_end_service
 from app.services import delivery_service, stock_service
 from app.schemas.vehicle_stock import (
     DeliveryLoadOut,
+    EditLoadBody,
     EndOfDayBody,
     ExtraLoadBody,
     LoadedLineOut,
@@ -173,6 +176,11 @@ def load_vehicle(
     partner = db.get(User, payload.delivery_partner_id)
     if partner is None or partner.organization_id != org_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="delivery_partner_id is not a user in your firm")
+    if not partner.is_active or not delivery_service.is_delivery_partner(db, partner):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="delivery_partner_id is not an active delivery partner in your firm",
+        )
     day_end_service.require_stock_day_open(db, org_id, partner.id)
     # An "own"-scope user may only start a loading session for themselves —
     # not stock a van "for" a colleague.
@@ -182,10 +190,32 @@ def load_vehicle(
             detail="You may only start a vehicle loading session for yourself",
         )
 
+    # Every line names a product, and each product (and variant) once: two lines for the
+    # same product would silently become two rows on the vehicle.
+    seen: set[tuple[str, str | None]] = set()
+    for it in payload.items:
+        if not it.product_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Each item needs a product_id (delivery_item_id is only for loading against a delivery_id)",
+            )
+        key = (it.product_id, it.variant_id)
+        if key in seen:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The same product is listed twice. Send each product once with its total quantity.",
+            )
+        seen.add(key)
+
+    # Serialise concurrent starts for the same partner (a double-tapped button), so two
+    # requests can't both pass the "no active session" check and deduct stock twice.
+    db.query(User.id).filter(User.id == partner.id).with_for_update().first()
+
     # Check for active session
     active = (
         db.query(VehicleLoading)
         .filter(
+            VehicleLoading.organization_id == org_id,
             VehicleLoading.delivery_partner_id == partner.id,
             VehicleLoading.status == "active",
         )
@@ -201,10 +231,16 @@ def load_vehicle(
     if warehouse is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid warehouse")
 
+    vehicle_id = payload.vehicle_id
+    if not vehicle_id:
+        # No vehicle named: the partner's assigned active vehicle, as a delivery load does.
+        assigned = delivery_service.get_driver_active_vehicle(db, org_id, partner.id)
+        vehicle_id = assigned.id if assigned is not None else None
+
     loading = VehicleLoading(
         organization_id=org_id,
         delivery_partner_id=partner.id,
-        vehicle_id=payload.vehicle_id,
+        vehicle_id=vehicle_id,
         warehouse_id=warehouse.id,
         date=payload.date or datetime.now(timezone.utc),
         status="active",
@@ -358,6 +394,160 @@ def add_extra_load(
                     delivered_qty=0,
                 )
             )
+
+    db.commit()
+    db.refresh(loading)
+    return loading
+
+
+# Deliveries whose loaded goods are on the vehicle and not yet handed over (a failed one's
+# goods stay on the vehicle until the end-of-day return, or are moved to another delivery).
+_OPEN_DELIVERY_STATUSES = ("loaded", "in_transit", "partially_delivered", "failed")
+
+
+def _owed_to_open_deliveries(db: Session, org_id: str, partner_id: str) -> dict[tuple[str, str | None], float]:
+    """Per (product, variant): units loaded for this partner's open deliveries and not yet
+    delivered. An Edit Load may never take the vehicle below these plus what was already
+    delivered / returned on the run."""
+    rows = (
+        db.query(
+            DeliveryItem.product_id,
+            DeliveryItem.variant_id,
+            func.sum(DeliveryItem.loaded_quantity - DeliveryItem.delivered_quantity),
+        )
+        .join(Delivery, Delivery.id == DeliveryItem.delivery_id)
+        .filter(
+            Delivery.organization_id == org_id,
+            Delivery.delivery_partner_id == partner_id,
+            Delivery.status.in_(_OPEN_DELIVERY_STATUSES),
+        )
+        .group_by(DeliveryItem.product_id, DeliveryItem.variant_id)
+        .all()
+    )
+    return {(p, v): max(float(q or 0), 0.0) for p, v, q in rows if p}
+
+
+def _load_conflict(code: str, message: str, **extra) -> HTTPException:  # noqa: ANN003
+    return HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": code, "message": message, **extra})
+
+
+@router.patch("/{id}/items", response_model=VehicleLoadingOut)
+def edit_load(
+    id: str,
+    payload: EditLoadBody,
+    user: User = Depends(_edit),
+    _unlocked: User = Depends(require_unlocked_org),
+    db: Session = Depends(get_db),
+) -> VehicleLoading:
+    """Edit Load: correct what is loaded on an ACTIVE vehicle run.
+
+    Each item's `quantity` is the corrected TOTAL on the vehicle for that product (first
+    load + extra loads), not a change. Going up takes the difference out of the run's
+    warehouse; going down puts it back. Same quantity: nothing moves. All lines or none.
+
+    Refused (nothing changes):
+      - the run is closed (409 LOADING_SESSION_CLOSED) or the partner's Day-End for today is
+        submitted / approved (409 DAY_END_CLOSED);
+      - a quantity below what was delivered, returned, or is still owed to the partner's open
+        deliveries (loaded / in transit / partially delivered / failed) (409 LOAD_BELOW_COMMITTED);
+      - a reduction of a batch- or serial-tracked product: which lot or serial goes back is
+        unknown, so use the end-of-day return (409 TRACKED_PRODUCT_REDUCTION);
+      - not enough available warehouse stock for an increase (400), a product not in your
+        firm or a variant not of that product (400), the same product twice (400).
+    """
+    from app.services import tracking_service
+
+    org_id = _org_id(user)
+    loading = _owned(db, id, org_id, user)
+    # Lock the run (as a delivery confirm does) so a concurrent confirm, extra load or
+    # second edit waits and is validated against what this one commits.
+    db.execute(sa_update(VehicleLoading).where(VehicleLoading.id == loading.id).values(status=VehicleLoading.status))
+    db.refresh(loading)
+    db.query(VehicleLoadingItem).filter(VehicleLoadingItem.loading_id == loading.id).populate_existing().all()
+    if loading.status != "active":
+        raise _load_conflict("LOADING_SESSION_CLOSED", "This vehicle run is closed; its load can no longer be edited.")
+    day_end_service.require_stock_day_open(db, org_id, loading.delivery_partner_id)
+
+    wh_id = loading.warehouse_id or stock_service.default_warehouse(db, org_id).id
+    warehouse = stock_service.owned_warehouse(db, wh_id, org_id, require_active=True)
+    if warehouse is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid source warehouse for this run")
+
+    owed = _owed_to_open_deliveries(db, org_id, loading.delivery_partner_id)
+    plan: list[tuple] = []          # (line or None, product, variant, delta, name)
+    seen: set[tuple[str, str | None]] = set()
+    for it in payload.items:
+        key = (it.product_id, it.variant_id)
+        if key in seen:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The same product is listed twice. Send each product once with its corrected quantity.",
+            )
+        seen.add(key)
+        product = db.get(Product, it.product_id)
+        if product is None or product.organization_id != org_id:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="An item's product is not in your firm")
+        variant = None
+        if it.variant_id:
+            variant = db.get(ProductVariant, it.variant_id)
+            if variant is None or variant.product_id != product.id:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="An item's variant is invalid")
+
+        line = next((x for x in loading.items if x.product_id == it.product_id and x.variant_id == it.variant_id), None)
+        current = (line.loaded_qty or 0) + (line.extra_qty or 0) if line is not None else 0
+        delta = it.quantity - current
+        if delta == 0:
+            continue
+        name = line.product_name if line is not None else product.line_item_name(variant)
+        if delta < 0:
+            done = (line.delivered_qty or 0) + (line.returned_qty or 0)
+            floor = done + owed.get(key, 0)
+            if it.quantity < floor:
+                raise _load_conflict(
+                    "LOAD_BELOW_COMMITTED",
+                    f"{name}: at least {floor:g} must stay on the vehicle (delivered, returned or still to be "
+                    f"delivered on open deliveries), so it cannot be set to {it.quantity}.",
+                    product_id=product.id, variant_id=it.variant_id, minimum_quantity=floor,
+                )
+            if tracking_service.tracks_batches(product) or tracking_service.tracks_serials(product):
+                raise _load_conflict(
+                    "TRACKED_PRODUCT_REDUCTION",
+                    f"{name} is batch / serial tracked: return it with the end-of-day return instead.",
+                    product_id=product.id, variant_id=it.variant_id,
+                )
+        else:
+            avail = stock_service.available(db, warehouse.id, product.id, it.variant_id)
+            if avail < delta:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Insufficient warehouse stock for {name}: {delta} more needed, {avail:g} available",
+                )
+        plan.append((line, product, variant, delta, name))
+
+    # Every line checked: now move the stock. Any failure below rolls back the whole request.
+    for line, product, variant, delta, name in plan:
+        variant_id = variant.id if variant is not None else None
+        if delta > 0:
+            stock_service.adjust_on_hand(
+                db, org_id, warehouse.id, product.id, variant_id, -delta, movement_type="delivery_out",
+                note=f"Vehicle Load Edit +{delta} (Session: {loading.id[:8]})", created_by=user.id,
+            )
+            if line is None:
+                loading.items.append(VehicleLoadingItem(
+                    product_id=product.id, variant_id=variant_id, product_name=name,
+                    loaded_qty=0, extra_qty=delta, returned_qty=0, delivered_qty=0,
+                ))
+            else:
+                line.extra_qty = (line.extra_qty or 0) + delta
+        else:
+            back = -delta
+            stock_service.adjust_on_hand(
+                db, org_id, warehouse.id, product.id, variant_id, back, movement_type="adjustment",
+                note=f"Vehicle Load Edit -{back} (Session: {loading.id[:8]})", created_by=user.id,
+            )
+            from_extra = min(line.extra_qty or 0, back)   # extra loads come off first
+            line.extra_qty = (line.extra_qty or 0) - from_extra
+            line.loaded_qty = (line.loaded_qty or 0) - (back - from_extra)
 
     db.commit()
     db.refresh(loading)

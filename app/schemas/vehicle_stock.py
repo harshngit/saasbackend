@@ -180,6 +180,26 @@ class ExtraLoadBody(BaseModel):
     items: list[ExtraLoadItem] = Field(min_length=1)
 
 
+class EditLoadItem(BaseModel):
+    product_id: str
+    variant_id: str | None = None
+    quantity: int = Field(
+        ge=0, strict=True,
+        description="The corrected TOTAL loaded on the vehicle for this product (first load + extra "
+                    "loads), not a change. Whole units only.")
+
+    @field_validator("variant_id", mode="before")
+    @classmethod
+    def _blank_to_none(cls, v: object) -> object:
+        return None if v == "" else v
+
+
+class EditLoadBody(BaseModel):
+    """Edit Load: the corrected loaded quantity per product of an ACTIVE vehicle run."""
+
+    items: list[EditLoadItem] = Field(min_length=1)
+
+
 class EndOfDayItem(BaseModel):
     product_id: str
     variant_id: str | None = None
