@@ -397,10 +397,22 @@ def list_all_plans(db: Session = Depends(get_db)) -> list[Plan]:
     return db.query(Plan).order_by(Plan.price_monthly).all()
 
 
+def _make_sole_default(db: Session, plan: Plan) -> None:
+    """There is one default plan — the one new trial organizations start on
+    (org_service.start_trial). Marking a plan default unmarks every other plan;
+    no organization's plan_id is changed by this."""
+    db.query(Plan).filter(Plan.id != plan.id, Plan.is_default.is_(True)).update(
+        {Plan.is_default: False}, synchronize_session="fetch"
+    )
+
+
 @router.post("/plans", response_model=PlanOut, status_code=status.HTTP_201_CREATED)
 def create_plan(payload: PlanCreate, db: Session = Depends(get_db)) -> Plan:
     plan = Plan(**payload.model_dump())
     db.add(plan)
+    db.flush()
+    if plan.is_default:
+        _make_sole_default(db, plan)
     db.commit()
     db.refresh(plan)
     return plan
@@ -411,8 +423,11 @@ def update_plan(plan_id: str, payload: PlanUpdate, db: Session = Depends(get_db)
     plan = db.get(Plan, plan_id)
     if plan is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
-    for field, value in payload.model_dump(exclude_unset=True).items():
+    changes = payload.model_dump(exclude_unset=True)
+    for field, value in changes.items():
         setattr(plan, field, value)
+    if changes.get("is_default"):
+        _make_sole_default(db, plan)
     db.commit()
     db.refresh(plan)
     return plan
