@@ -176,8 +176,39 @@ def approve_upgrade(db: Session, org: Organization) -> Organization:
 
 
 def reject_upgrade(db: Session, org: Organization, reason: str | None) -> Organization:
-    org.upgrade_status = UpgradeStatus.REJECTED.value
-    org.upgrade_reject_reason = reason
+    """Super Admin rejects the pending request.
+
+    Same rule as approve_upgrade: only a request pending right now, else 409
+    NO_PENDING_UPGRADE with nothing written. A rejection leaves the plan, status,
+    billing cycle and expiry alone and ends the request: upgrade_status = rejected,
+    upgrade_reject_reason = the reason, requested_plan_id cleared (so, as after an
+    approval, requested_plan_id is set only while a request is pending). The tenant
+    can send a new request straight away. Compare-and-set, so a reject racing an
+    approve (or another reject) cannot both apply.
+    """
+    db.refresh(org)
+    requested_plan_id = org.requested_plan_id
+    if org.upgrade_status != UpgradeStatus.PENDING.value or requested_plan_id is None:
+        raise _no_pending_upgrade("This organization has no pending upgrade request to reject")
+    applied = (
+        db.query(Organization)
+        .filter(
+            Organization.id == org.id,
+            Organization.upgrade_status == UpgradeStatus.PENDING.value,
+            Organization.requested_plan_id == requested_plan_id,
+        )
+        .update(
+            {
+                Organization.upgrade_status: UpgradeStatus.REJECTED.value,
+                Organization.upgrade_reject_reason: reason,
+                Organization.requested_plan_id: None,
+            },
+            synchronize_session=False,
+        )
+    )
+    if applied != 1:
+        db.rollback()
+        raise _no_pending_upgrade("This upgrade request has already been decided")
     db.commit()
     db.refresh(org)
     return org

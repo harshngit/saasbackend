@@ -17,7 +17,7 @@ from sqlalchemy import event
 from app.core.database import Base, SessionLocal, engine
 from app.core.security import create_access_token, hash_password
 from app.main import app
-from app.models import Customer, CustomerPayment, Delivery, Role, SalesOrder, User, Vehicle
+from app.models import Customer, CustomerPayment, Delivery, Organization, Plan, Role, SalesOrder, User, Vehicle
 from app.models.enums import SystemRole
 
 Base.metadata.create_all(bind=engine)
@@ -40,6 +40,12 @@ def _org(prefix: str = "Mobile Dash"):
     db = SessionLocal()
     try:
         org_id = db.query(User).filter(User.email == email).one().organization_id
+        # The Staff Detail page (GET /users/{id}/overview) needs the Employees feature,
+        # which a plan-less trial firm does not have.
+        enterprise = db.query(Plan).filter(Plan.name == "Enterprise").first()
+        if enterprise is not None:
+            db.get(Organization, org_id).plan_id = enterprise.id
+            db.commit()
     finally:
         db.close()
     return {"org_id": org_id, "admin": {"Authorization": f"Bearer {r.json()['tokens']['access_token']}"}}

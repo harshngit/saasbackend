@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.files import delete_replaced_file, normalize_file_url, save_upload
-from app.core.deps import get_current_user, require_any_permission, require_system_role
+from app.core.deps import get_current_user, require_any_permission, require_system_role, require_unlocked_org
 from app.core import reference_data as R
 from app.core.reference_data import (
     BANK_NAMES,
@@ -179,7 +179,7 @@ def get_company_settings(
     return CompanySettingsOut(business_type=None, financial_year=None, **keep)
 
 
-@router.put("/settings", response_model=CompanySettingsOut)
+@router.put("/settings", dependencies=[Depends(require_unlocked_org)], response_model=CompanySettingsOut)
 def update_company_settings(
     payload: CompanySettingsUpdate,
     admin: User = Depends(_ADMIN),
@@ -287,7 +287,7 @@ def _numbered_branches(branches: list[dict]) -> list[dict]:
     return [{**b, "id": b.get("id") or str(uuid.uuid4())} for b in branches]
 
 
-@router.post("/settings/logo", response_model=UploadResponse)
+@router.post("/settings/logo", dependencies=[Depends(require_unlocked_org)], response_model=UploadResponse)
 def upload_logo(
     request: Request,
     file: UploadFile = File(...),
@@ -305,7 +305,7 @@ def upload_logo(
     return UploadResponse(url=normalize_file_url(new_logo))
 
 
-@router.post("/settings/signature", response_model=UploadResponse)
+@router.post("/settings/signature", dependencies=[Depends(require_unlocked_org)], response_model=UploadResponse)
 def upload_signature(
     request: Request,
     file: UploadFile = File(...),
@@ -349,7 +349,7 @@ def _store_document(
     )
 
 
-@router.post("/settings/upload-file", response_model=UploadResponse)
+@router.post("/settings/upload-file", dependencies=[Depends(require_unlocked_org)], response_model=UploadResponse)
 def upload_settings_file(
     request: Request,
     file: UploadFile = File(...),
@@ -393,6 +393,7 @@ def list_other_documents(admin: User = Depends(_ADMIN), db: Session = Depends(ge
 
 @router.post(
     "/settings/documents/other",
+    dependencies=[Depends(require_unlocked_org)],
     response_model=list[OtherDocument],
     status_code=status.HTTP_201_CREATED,
 )
@@ -435,7 +436,7 @@ def upload_other_documents(
     return _save_documents(db, org, documents)
 
 
-@router.delete("/settings/documents/other/{document_id}", response_model=list[OtherDocument])
+@router.delete("/settings/documents/other/{document_id}", dependencies=[Depends(require_unlocked_org)], response_model=list[OtherDocument])
 def delete_other_document(
     document_id: str,
     admin: User = Depends(_ADMIN),
@@ -454,7 +455,7 @@ def delete_other_document(
     return result
 
 
-@router.delete("/settings/documents/other", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/settings/documents/other", dependencies=[Depends(require_unlocked_org)], status_code=status.HTTP_204_NO_CONTENT)
 def clear_other_documents(admin: User = Depends(_ADMIN), db: Session = Depends(get_db)) -> None:
     """Remove every "Other Business Document" for this company."""
     org = _admin_org(admin, db)
@@ -474,7 +475,7 @@ def clear_other_documents(admin: User = Depends(_ADMIN), db: Session = Depends(g
 # BusinessDocumentSlot, and a path parameter declared first would shadow it.
 
 
-@router.post("/settings/documents/{slot}", response_model=CompanySettingsOut)
+@router.post("/settings/documents/{slot}", dependencies=[Depends(require_unlocked_org)], response_model=CompanySettingsOut)
 def upload_business_document(
     request: Request,
     slot: BusinessDocumentSlot,
@@ -499,7 +500,7 @@ def upload_business_document(
     return org
 
 
-@router.delete("/settings/documents/{slot}", response_model=CompanySettingsOut)
+@router.delete("/settings/documents/{slot}", dependencies=[Depends(require_unlocked_org)], response_model=CompanySettingsOut)
 def clear_business_document(
     slot: BusinessDocumentSlot,
     admin: User = Depends(_ADMIN),
@@ -549,7 +550,7 @@ def get_field_settings(
     }
 
 
-@router.put("/settings/fields", response_model=FieldSettingsOut)
+@router.put("/settings/fields", dependencies=[Depends(require_unlocked_org)], response_model=FieldSettingsOut)
 def update_field_settings(
     payload: FieldSettingsUpdate,
     admin: User = Depends(_ADMIN),

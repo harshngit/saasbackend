@@ -17,6 +17,7 @@ from app.core.deps import (
     require_entitlement,
     require_permission,
     require_system_role,
+    require_unlocked_org,
 )
 from app.core.files import delete_replaced_file, save_upload
 from app.models import Organization, StoredFile, SystemRole, User
@@ -102,7 +103,7 @@ def get_invoice_settings(
     return InvoiceSettings(**workflow.invoice_settings(_org(admin)))
 
 
-@router.patch("/invoice-settings", response_model=InvoiceSettings)
+@router.patch("/invoice-settings", dependencies=[Depends(require_unlocked_org)], response_model=InvoiceSettings)
 def update_invoice_settings(
     payload: InvoiceSettingsUpdate,
     admin: User = Depends(_ADMIN),
@@ -174,7 +175,7 @@ def get_organization_theme(
     return OrganizationThemeOut.from_theme(theme)
 
 
-@router.patch("/organization/theme", response_model=OrganizationThemeOut)
+@router.patch("/organization/theme", dependencies=[Depends(require_unlocked_org)], response_model=OrganizationThemeOut)
 def update_organization_theme(
     payload: OrganizationThemeUpdate,
     admin: User = Depends(_ADMIN),
@@ -197,7 +198,7 @@ def update_organization_theme(
     return OrganizationThemeOut.from_theme(theme)
 
 
-@router.post("/organization/theme/background", response_model=OrganizationThemeOut)
+@router.post("/organization/theme/background", dependencies=[Depends(require_unlocked_org)], response_model=OrganizationThemeOut)
 def upload_theme_background(
     request: Request,
     file: UploadFile = File(...),
@@ -226,7 +227,7 @@ def upload_theme_background(
     return OrganizationThemeOut.from_theme(theme)
 
 
-@router.delete("/organization/theme/background", response_model=OrganizationThemeOut)
+@router.delete("/organization/theme/background", dependencies=[Depends(require_unlocked_org)], response_model=OrganizationThemeOut)
 def delete_theme_background(
     admin: User = Depends(_ADMIN),
     db: Session = Depends(get_db),
@@ -245,7 +246,7 @@ def delete_theme_background(
     return OrganizationThemeOut.from_theme(theme)
 
 
-@router.post("/organization/theme/reset", response_model=OrganizationThemeOut)
+@router.post("/organization/theme/reset", dependencies=[Depends(require_unlocked_org)], response_model=OrganizationThemeOut)
 def reset_organization_theme(
     admin: User = Depends(_ADMIN),
     db: Session = Depends(get_db),
@@ -293,8 +294,8 @@ def get_payment_gateway(
     return out
 
 
-@router.put("/settings/payment-gateway", response_model=PaymentGatewayOut)
-@router.put("/payment-gateway", response_model=PaymentGatewayOut, include_in_schema=False)
+@router.put("/settings/payment-gateway", dependencies=[Depends(require_unlocked_org)], response_model=PaymentGatewayOut)
+@router.put("/payment-gateway", dependencies=[Depends(require_unlocked_org)], response_model=PaymentGatewayOut, include_in_schema=False)
 def put_payment_gateway(
     payload: PaymentGatewayIn,
     admin: User = Depends(_ADMIN),
@@ -308,8 +309,8 @@ def put_payment_gateway(
     return invoice_payment_link_service.format_gateway_out(gateway, org.id)
 
 
-@router.delete("/settings/payment-gateway", status_code=status.HTTP_200_OK)
-@router.delete("/payment-gateway", status_code=status.HTTP_200_OK, include_in_schema=False)
+@router.delete("/settings/payment-gateway", dependencies=[Depends(require_unlocked_org)], status_code=status.HTTP_200_OK)
+@router.delete("/payment-gateway", dependencies=[Depends(require_unlocked_org)], status_code=status.HTTP_200_OK, include_in_schema=False)
 def delete_payment_gateway(
     admin: User = Depends(_ADMIN), db: Session = Depends(get_db)
 ) -> dict:
@@ -321,8 +322,8 @@ def delete_payment_gateway(
     return {"detail": "Payment gateway removed"}
 
 
-@router.post("/settings/payment-gateway/test", response_model=PaymentGatewayOut)
-@router.post("/payment-gateway/test", response_model=PaymentGatewayOut, include_in_schema=False)
+@router.post("/settings/payment-gateway/test", dependencies=[Depends(require_unlocked_org)], response_model=PaymentGatewayOut)
+@router.post("/payment-gateway/test", dependencies=[Depends(require_unlocked_org)], response_model=PaymentGatewayOut, include_in_schema=False)
 def test_payment_gateway(
     admin: User = Depends(_ADMIN), db: Session = Depends(get_db)
 ) -> PaymentGatewayOut:

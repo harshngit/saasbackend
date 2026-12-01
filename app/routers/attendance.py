@@ -11,6 +11,7 @@ from app.core.deps import (
     require_entitlement,
     require_permission,
     require_system_role,
+    require_unlocked_org,
 )
 from app.core.pagination import paginate
 from app.core.sorting import apply_sorting
@@ -55,7 +56,7 @@ def _date_range(date_from: str | None, date_to: str | None) -> tuple[date | None
     return d_from, d_to
 
 
-@router.post("/check-in", response_model=AttendanceOut, status_code=status.HTTP_201_CREATED)
+@router.post("/check-in", dependencies=[Depends(require_unlocked_org)], response_model=AttendanceOut, status_code=status.HTTP_201_CREATED)
 def check_in(payload: CheckInBody, user: User = Depends(_mark), db: Session = Depends(get_db)) -> Attendance:
     """Record one of the four daily checkpoints for the logged-in user. The day is the
     organization's calendar day (a 01:00 IST check-in belongs to that IST date)."""

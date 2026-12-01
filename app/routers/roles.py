@@ -3,7 +3,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import require_entitlement, require_system_role
+from app.core.deps import require_entitlement, require_system_role, require_unlocked_org
 from app.core.permissions import catalog, normalize_permissions
 from app.models import Role, SystemRole, User
 from app.schemas.role import RoleCreate, RoleOut, RoleUpdate
@@ -55,7 +55,7 @@ def list_roles(
     return [_out(db, role) for role in roles]
 
 
-@router.post("", response_model=RoleOut, status_code=status.HTTP_201_CREATED)
+@router.post("", dependencies=[Depends(require_unlocked_org)], response_model=RoleOut, status_code=status.HTTP_201_CREATED)
 def create_role(
     payload: RoleCreate,
     admin: User = Depends(_ADMIN),
@@ -99,7 +99,7 @@ def get_role(
     return _out(db, _get_owned_role(db, role_id, admin))
 
 
-@router.patch("/{role_id}", response_model=RoleOut)
+@router.patch("/{role_id}", dependencies=[Depends(require_unlocked_org)], response_model=RoleOut)
 def update_role(
     role_id: str,
     payload: RoleUpdate,
@@ -127,7 +127,7 @@ def update_role(
     return _out(db, role)
 
 
-@router.delete("/{role_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{role_id}", dependencies=[Depends(require_unlocked_org)], status_code=status.HTTP_204_NO_CONTENT)
 def delete_role(
     role_id: str,
     admin: User = Depends(_ADMIN),

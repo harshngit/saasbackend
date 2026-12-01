@@ -105,10 +105,22 @@ def _check_seat_available(db: Session, organization_id: str) -> None:
     entitlement_service.check_entitlement(db, org, "employee.staff")
 
 
+def _require_staff_feature(db: Session, admin: User) -> None:
+    """Employee Management needs the plan's `employee.staff` feature (403
+    PLAN_FEATURE_NOT_AVAILABLE), the same gate POST /users has."""
+    entitlement_service.check_entitlement(db, admin.organization, "employee.staff")
+
+
 def _owned_user(db: Session, user_id: str, admin: User) -> User:
+    """Another employee of the admin's firm, for the Employee Management routes.
+
+    Gated by `employee.staff` unless it is the admin's own record, so an admin on a
+    plan without Employees still reaches their own profile here."""
     target = db.get(User, user_id)
     if target is None or target.organization_id != admin.organization_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found in this firm")
+    if target.id != admin.id:
+        _require_staff_feature(db, admin)
     return target
 
 
@@ -312,6 +324,7 @@ def list_staff(
 
     Rows come back flat — one row per employee, everything at the top level. The
     sectioned profile is what GET /users/{id} serves."""
+    _require_staff_feature(db, admin)
     query = db.query(User).filter(User.organization_id == admin.organization_id)
     if role_id is not None:
         query = query.filter(User.role_id == role_id)

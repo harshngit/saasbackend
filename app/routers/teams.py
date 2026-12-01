@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import require_system_role
+from app.core.deps import require_system_role, require_unlocked_org
 from app.models import SystemRole, Team, User
 from app.schemas.team import TeamCreate, TeamOut, TeamUpdate
 from app.services import team_service
@@ -20,7 +20,7 @@ def _out(team: Team) -> TeamOut:
     return out
 
 
-@router.post("", response_model=TeamOut, status_code=status.HTTP_201_CREATED)
+@router.post("", dependencies=[Depends(require_unlocked_org)], response_model=TeamOut, status_code=status.HTTP_201_CREATED)
 def create_team(
     payload: TeamCreate,
     admin: User = Depends(_ADMIN),
@@ -47,7 +47,7 @@ def get_team(
     return _out(team_service.get_team(db, admin.organization_id, team_id))
 
 
-@router.patch("/{team_id}", response_model=TeamOut)
+@router.patch("/{team_id}", dependencies=[Depends(require_unlocked_org)], response_model=TeamOut)
 def update_team(
     team_id: str,
     payload: TeamUpdate,
@@ -62,8 +62,8 @@ def update_team(
 from app.schemas.bulk import BulkDelete, BulkDeleteResult
 
 
-@router.post("/bulk-delete", response_model=BulkDeleteResult)
-@router.delete("/bulk-delete", response_model=BulkDeleteResult)
+@router.post("/bulk-delete", dependencies=[Depends(require_unlocked_org)], response_model=BulkDeleteResult)
+@router.delete("/bulk-delete", dependencies=[Depends(require_unlocked_org)], response_model=BulkDeleteResult)
 def bulk_delete_teams(
     payload: BulkDelete,
     admin: User = Depends(_ADMIN),
@@ -84,7 +84,7 @@ def bulk_delete_teams(
     return BulkDeleteResult(deleted=len(teams))
 
 
-@router.delete("/{team_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{team_id}", dependencies=[Depends(require_unlocked_org)], status_code=status.HTTP_204_NO_CONTENT)
 
 def delete_team(
     team_id: str,
