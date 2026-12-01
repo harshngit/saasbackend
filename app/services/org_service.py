@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
+from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -11,8 +12,18 @@ _FIRST_COMPANY_NUMBER = 10001
 
 
 def get_default_plan(db: Session) -> Plan | None:
-    """The plan new trial orgs are placed on (the free/default plan), if seeded."""
-    return db.query(Plan).filter(Plan.is_default.is_(True)).first()
+    """The plan new trial orgs are placed on (the free/default plan), if one is set.
+
+    Only one plan is meant to be default (the Super Admin plan endpoints keep it
+    that way). Should older data carry more than one, the earliest-created wins, so
+    the answer never depends on the order the database happens to return rows in.
+    """
+    return (
+        db.query(Plan)
+        .filter(Plan.is_default.is_(True))
+        .order_by(Plan.created_at.asc(), Plan.id.asc())
+        .first()
+    )
 
 
 def ensure_company_code(db: Session, org: Organization, auto_commit: bool = True) -> str:
@@ -109,13 +120,56 @@ def request_upgrade(db: Session, org: Organization, plan: Plan, billing_cycle: B
     return org
 
 
+def _no_pending_upgrade(message: str, code: str = "NO_PENDING_UPGRADE") -> HTTPException:
+    return HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": code, "message": message})
+
+
 def approve_upgrade(db: Session, org: Organization) -> Organization:
-    """Super Admin approves: move the org onto its requested plan and activate it."""
-    org.plan_id = org.requested_plan_id
-    org.status = OrganizationStatus.ACTIVE
-    org.upgrade_status = UpgradeStatus.APPROVED.value
-    org.upgrade_reject_reason = None
-    org.requested_plan_id = None  # clear the pending request
+    """Super Admin approves: move the org onto its requested plan and activate it.
+
+    Only a request that is pending right now is approved. Without one (already
+    approved, rejected, never sent, or the requested plan cleared) this answers 409
+    NO_PENDING_UPGRADE and writes nothing — it never copies an empty
+    requested_plan_id into plan_id.
+
+    The write is a compare-and-set on (upgrade_status = pending, requested_plan_id =
+    the plan checked here), so of two approvals racing each other exactly one
+    matches the row; the other finds the request already consumed and gets the same
+    409, leaving the org on the plan the first one applied.
+    """
+    db.refresh(org)  # judge the request as it is now, not as an earlier read saw it
+    requested_plan_id = org.requested_plan_id
+    if org.upgrade_status != UpgradeStatus.PENDING.value or requested_plan_id is None:
+        raise _no_pending_upgrade("This organization has no pending upgrade request to approve")
+    plan = db.get(Plan, requested_plan_id)
+    if plan is None or not plan.is_active:
+        # Same rule as raising the request and as the platform-staff approval flow.
+        raise _no_pending_upgrade(
+            "The requested plan no longer exists or is no longer available",
+            code="REQUESTED_PLAN_UNAVAILABLE",
+        )
+
+    applied = (
+        db.query(Organization)
+        .filter(
+            Organization.id == org.id,
+            Organization.upgrade_status == UpgradeStatus.PENDING.value,
+            Organization.requested_plan_id == requested_plan_id,
+        )
+        .update(
+            {
+                Organization.plan_id: requested_plan_id,
+                Organization.status: OrganizationStatus.ACTIVE,
+                Organization.upgrade_status: UpgradeStatus.APPROVED.value,
+                Organization.upgrade_reject_reason: None,
+                Organization.requested_plan_id: None,  # clear the pending request
+            },
+            synchronize_session=False,
+        )
+    )
+    if applied != 1:
+        db.rollback()
+        raise _no_pending_upgrade("This upgrade request has already been decided")
     db.commit()
     db.refresh(org)
     return org

@@ -11,7 +11,7 @@ from app.core.files import delete_replaced_file
 from app.core.pagination import paginate
 from app.core.security import hash_password
 from app.core.sorting import apply_sorting
-from app.models import LEGACY_ROLE_BY_NAME, Role, SystemRole, Team, User, VehicleLoading
+from app.models import LEGACY_ROLE_BY_NAME, Organization, Role, SystemRole, Team, User, VehicleLoading
 
 STAFF_SORTABLE_FIELDS = {
     "name": User.name,
@@ -76,6 +76,33 @@ def _resolve_role(db: Session, admin: User, role_id: str | None, role_name: str 
             detail=f"'{role_id or role_name}' is not a role in your firm. Available roles: {available}",
         )
     return role
+
+
+def _check_seat_available(db: Session, organization_id: str) -> None:
+    """The plan checks for one more active user: `max_users` against the firm's
+    active users, then the `employee.staff` feature (PLAN_LIMIT_REACHED /
+    PLAN_FEATURE_NOT_AVAILABLE).
+
+    Run for every way a user becomes active — POST /users and an inactive -> active
+    PATCH — so reactivation cannot get past the plan. The firm's row is locked first
+    (SELECT ... FOR UPDATE on PostgreSQL; a no-op on SQLite) and held until the
+    request commits, so two requests racing for the last seat are serialised: the
+    second counts only after the first has committed its user.
+    """
+    org = (
+        db.query(Organization)
+        .filter(Organization.id == organization_id)
+        .with_for_update(of=Organization)
+        .populate_existing()
+        .one()
+    )
+    active_users_count = (
+        db.query(User)
+        .filter(User.organization_id == organization_id, User.is_active.is_(True))
+        .count()
+    )
+    entitlement_service.check_limit(db, org, "max_users", active_users_count)
+    entitlement_service.check_entitlement(db, org, "employee.staff")
 
 
 def _owned_user(db: Session, user_id: str, admin: User) -> User:
@@ -205,13 +232,7 @@ def create_staff(
     using the firm's `employee_id_prefix`, and `name` is composed from first +
     last name.
     """
-    active_users_count = (
-        db.query(User)
-        .filter(User.organization_id == admin.organization_id, User.is_active.is_(True))
-        .count()
-    )
-    entitlement_service.check_limit(db, admin.organization, "max_users", active_users_count)
-    entitlement_service.check_entitlement(db, admin.organization, "employee.staff")
+    _check_seat_available(db, admin.organization_id)
 
     data = payload.to_columns()
     email = data.get("email")
@@ -521,6 +542,13 @@ def update_user(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="You cannot deactivate your own account",
         )
+    if (
+        "status" in data
+        and data["status"] == AccountStatus.ACTIVE.value
+        and not target.is_active
+    ):
+        # Reactivating takes a seat exactly like adding a user does.
+        _check_seat_available(db, admin.organization_id)
     _check_columns(db, admin, data, target=target)
 
     if role_sent:
