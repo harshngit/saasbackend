@@ -51,15 +51,22 @@ def require_unlocked_org(
     """Gate for data-mutation endpoints: block if the org's trial has expired /
     it's locked or suspended. Super Admin (no org) is always allowed. Also lazily
     flips an expired trial to locked."""
+    ensure_org_unlocked(db, user)
+    return user
+
+
+def ensure_org_unlocked(db: Session, user: User) -> None:
+    """The check behind require_unlocked_org, for routes that decide per request
+    whether it applies (e.g. POST /files/upload, open to locked firms for support
+    attachments only)."""
     if user.effective_system_role == SystemRole.SUPER_ADMIN.value:
-        return user
+        return
     org = org_service.apply_trial_expiry(db, user.organization)
     if org is not None and org.status in LOCKED_STATUSES:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Your trial has expired. Please upgrade your plan to continue.",
         )
-    return user
 
 
 def require_system_role(*roles: SystemRole) -> Callable[[User], User]:

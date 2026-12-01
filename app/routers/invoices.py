@@ -1082,7 +1082,7 @@ def create_credit_note(
 # ---------------------- Razorpay Invoice Payment Links ----------------------
 
 
-@router.post("/{id}/payment-link", response_model=InvoicePaymentLinkOut, status_code=status.HTTP_201_CREATED)
+@router.post("/{id}/payment-link", dependencies=[Depends(require_unlocked_org)], response_model=InvoicePaymentLinkOut, status_code=status.HTTP_201_CREATED)
 def create_invoice_payment_link(
     id: str,
     payload: InvoicePaymentLinkCreate = InvoicePaymentLinkCreate(),
@@ -1113,7 +1113,7 @@ def list_invoice_payment_links(
     return [invoice_payment_link_service.to_payment_link_out(l) for l in links]
 
 
-@router.post("/{id}/payment-links/{link_id}/cancel", response_model=InvoicePaymentLinkOut)
+@router.post("/{id}/payment-links/{link_id}/cancel", dependencies=[Depends(require_unlocked_org)], response_model=InvoicePaymentLinkOut)
 def cancel_invoice_payment_link(
     id: str,
     link_id: str,

@@ -1,12 +1,12 @@
 import logging
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import get_current_user
+from app.core.deps import ensure_org_unlocked, get_current_user, require_unlocked_org
 from app.core.files import (
     MAX_UPLOAD_BYTES,
     content_disposition,
@@ -46,6 +46,11 @@ class FileUploadOut(BaseModel):
 def upload_file(
     request: Request,
     file: UploadFile = File(..., description="Any image, PDF, document or video up to 10 MB"),
+    purpose: str | None = Query(
+        default=None,
+        description="Send `support` when uploading a support-ticket attachment. That is the "
+                    "one upload a locked organization may still make (image or PDF only).",
+    ),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> FileUploadOut:
@@ -59,6 +64,17 @@ def upload_file(
     The per-field endpoints (POST /users/{id}/files/{field} and friends) still
     exist and additionally set the column for you; this one is the generic path.
     """
+    if purpose == "support":
+        # A locked firm must still be able to attach a screenshot to a support ticket
+        # (support routes take no lock, by design). Only the types a ticket accepts.
+        content_type = (file.content_type or "").lower()
+        if not (content_type.startswith("image/") or content_type == "application/pdf"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Support attachments must be an image or a PDF",
+            )
+    else:
+        ensure_org_unlocked(db, user)
     url, size = save_upload(
         db,
         user.organization_id,
@@ -125,7 +141,7 @@ def get_file(file_id: str, db: Session = Depends(get_db)) -> Response:
     )
 
 
-@router.delete("/{file_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{file_id}", dependencies=[Depends(require_unlocked_org)], status_code=status.HTTP_204_NO_CONTENT)
 def delete_file(
     file_id: str,
     user: User = Depends(get_current_user),

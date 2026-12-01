@@ -36,7 +36,13 @@ from app.schemas.organization_override import (
 )
 from app.schemas.plan import PlanCreate, PlanOut, PlanStatusUpdate, PlanUpdate
 from app.schemas.razorpay import SubscriptionPaymentOut
-from app.schemas.superadmin import EmailTestRequest, EmailTestResult, SuperAdminCreate, SuperAdminUpdate
+from app.schemas.superadmin import (
+    EmailTestRequest,
+    EmailTestResult,
+    ManualUpgradeRequestOut,
+    SuperAdminCreate,
+    SuperAdminUpdate,
+)
 from app.schemas.user import UserOut
 from app.schemas.pagination import PaginatedResponse
 from app.core.pagination import paginate
@@ -500,15 +506,84 @@ def get_organization(org_id: str, db: Session = Depends(get_db)) -> Organization
     return _get_org(db, org_id)
 
 
+# -------------------- Tenant (manual) upgrade requests --------------------
+# What a tenant Admin sends with POST /organizations/upgrade-request lives on the
+# organization row itself (requested_plan_id / upgrade_status / upgrade_requested_at),
+# one per organization. These two reads put it in front of the Super Admin; deciding
+# it is PATCH .../approve-upgrade and .../reject-upgrade. Separate from the
+# platform-staff requests under /platform/upgrade-requests.
+
+
+def _manual_request_out(org: Organization) -> ManualUpgradeRequestOut:
+    def plan_brief(plan: Plan | None) -> dict | None:
+        if plan is None:
+            return None
+        return {"id": plan.id, "name": plan.name,
+                "price_monthly": plan.price_monthly, "price_yearly": plan.price_yearly}
+
+    status_value = org.status.value if hasattr(org.status, "value") else str(org.status)
+    return ManualUpgradeRequestOut(
+        organization_id=org.id,
+        organization={"id": org.id, "name": org.name, "company_code": org.company_code, "email": org.email},
+        organization_status=status_value,
+        current_plan=plan_brief(org.plan),
+        requested_plan=plan_brief(org.requested_plan),
+        billing_cycle=org.billing_cycle,
+        upgrade_status=org.upgrade_status,
+        requested_at=org.upgrade_requested_at,
+        reject_reason=org.upgrade_reject_reason,
+        trial_ends_at=org.trial_ends_at,
+        plan_expires_at=org.plan_expires_at,
+    )
+
+
+@router.get("/organization-upgrade-requests", response_model=PaginatedResponse[ManualUpgradeRequestOut])
+def list_manual_upgrade_requests(
+    status_filter: str = Query(
+        default="pending", alias="status",
+        pattern="^(pending|approved|rejected|all)$",
+        description="pending (default) | approved | rejected | all",
+    ),
+    search: str | None = Query(default=None, description="Organization name, company code or email"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    db: Session = Depends(get_db),
+) -> PaginatedResponse[ManualUpgradeRequestOut]:
+    """Tenant upgrade requests, newest first. Default: the ones waiting for a decision."""
+    query = db.query(Organization)
+    if status_filter == "all":
+        query = query.filter(Organization.upgrade_status.in_(("pending", "approved", "rejected")))
+    else:
+        query = query.filter(Organization.upgrade_status == status_filter)
+    if search and search.strip():
+        like = f"%{search.strip()}%"
+        query = query.filter(or_(Organization.name.ilike(like), Organization.company_code.ilike(like),
+                                 Organization.email.ilike(like)))
+    query = query.order_by(Organization.upgrade_requested_at.desc().nulls_last(), Organization.id.desc())
+    result = paginate(query, page=page, page_size=page_size)
+    result.items = [_manual_request_out(org) for org in result.items]
+    return result
+
+
+@router.get("/organizations/{org_id}/upgrade-request", response_model=ManualUpgradeRequestOut)
+def get_manual_upgrade_request(org_id: str, db: Session = Depends(get_db)) -> ManualUpgradeRequestOut:
+    """One organization's tenant upgrade request, whatever its state (`upgrade_status`
+    is `none` / null when it never sent one)."""
+    return _manual_request_out(_get_org(db, org_id))
+
+
 @router.patch("/organizations/{org_id}/approve-upgrade", response_model=OrganizationOut)
 def approve_upgrade(org_id: str, db: Session = Depends(get_db)) -> Organization:
-    """Approve the pending upgrade: activate the org on its requested plan."""
+    """Approve the pending tenant upgrade: activate the org on its requested plan.
+    409 NO_PENDING_UPGRADE when nothing is pending (incl. a second click)."""
     org = _get_org(db, org_id)
     return org_service.approve_upgrade(db, org)
 
 
 @router.patch("/organizations/{org_id}/reject-upgrade", response_model=OrganizationOut)
 def reject_upgrade(org_id: str, payload: RejectUpgrade, db: Session = Depends(get_db)) -> Organization:
+    """Reject the pending tenant upgrade. 409 NO_PENDING_UPGRADE when nothing is
+    pending; otherwise upgrade_status = rejected and requested_plan_id is cleared."""
     org = _get_org(db, org_id)
     return org_service.reject_upgrade(db, org, payload.reason)
 

@@ -1249,7 +1249,7 @@ def delivery_challan(
 from app.schemas.delivery import DeliveryNoteCreate, DeliveryNoteOut
 
 
-@router.post("/notes", response_model=DeliveryNoteOut, status_code=status.HTTP_201_CREATED)
+@router.post("/notes", dependencies=[Depends(require_unlocked_org)], response_model=DeliveryNoteOut, status_code=status.HTTP_201_CREATED)
 def create_delivery_note(
     payload: DeliveryNoteCreate,
     user: User = Depends(_note_create_guard),
