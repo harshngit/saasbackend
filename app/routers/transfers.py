@@ -19,6 +19,7 @@ from app.schemas.pagination import PaginatedResponse
 from app.schemas.transfer import (
     WarehouseTransferCreate,
     WarehouseTransferOut,
+    WarehouseTransferUpdate,
 )
 from app.services import stock_service
 
@@ -219,6 +220,71 @@ def get_transfer(
 ) -> WarehouseTransfer:
     """Get details of a specific warehouse transfer."""
     return _owned_transfer(db, id, _org_id(user))
+
+
+def _build_items(db: Session, org_id: str, items) -> list[WarehouseTransferItem]:  # noqa: ANN001
+    built = []
+    for item in items:
+        product = db.get(Product, item.product_id)
+        if product is None or product.organization_id != org_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=f"Product {item.product_id} not found in organization"
+            )
+        if item.variant_id:
+            variant = db.get(ProductVariant, item.variant_id)
+            if variant is None or variant.product_id != product.id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail=f"Variant {item.variant_id} is invalid for product"
+                )
+        built.append(WarehouseTransferItem(product_id=product.id, variant_id=item.variant_id, quantity=item.quantity))
+    return built
+
+
+@router.patch("/{id}", response_model=WarehouseTransferOut)
+def update_transfer(
+    id: str,
+    payload: WarehouseTransferUpdate,
+    user: User = Depends(_edit),
+    _unlocked: User = Depends(require_unlocked_org),
+    db: Session = Depends(get_db),
+) -> WarehouseTransfer:
+    """Edit a DRAFT transfer: source / destination warehouse, notes, and the items
+    (sent items replace the whole list). Nothing moves on a draft, so this never
+    touches stock. Once dispatched, received or cancelled it is 400. Row-locked, so an
+    edit racing a dispatch either lands before it or is refused."""
+    org_id = _org_id(user)
+    transfer = _locked_transfer(db, id, org_id)
+    if transfer.status != "draft":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Only draft transfers can be edited (current status: '{transfer.status}')",
+        )
+    data = payload.model_dump(exclude_unset=True)
+    source_id = data.get("source_warehouse_id") or transfer.source_warehouse_id
+    dest_id = data.get("destination_warehouse_id") or transfer.destination_warehouse_id
+    if source_id == dest_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Source and destination warehouses cannot be the same",
+        )
+    if "source_warehouse_id" in data:
+        if stock_service.owned_warehouse(db, source_id, org_id, require_active=True) is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or unowned source warehouse")
+        transfer.source_warehouse_id = source_id
+    if "destination_warehouse_id" in data:
+        if stock_service.owned_warehouse(db, dest_id, org_id, require_active=True) is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or unowned destination warehouse")
+        transfer.destination_warehouse_id = dest_id
+    if "notes" in data:
+        transfer.notes = data["notes"]
+    if payload.items is not None:
+        new_items = _build_items(db, org_id, payload.items)
+        transfer.items.clear()
+        db.flush()
+        transfer.items.extend(new_items)
+    db.commit()
+    db.refresh(transfer)
+    return transfer
 
 
 @router.post("/{id}/dispatch", response_model=WarehouseTransferOut)

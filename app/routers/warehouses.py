@@ -14,6 +14,7 @@ from app.core.deps import require_entitlement, require_permission, require_unloc
 from app.core.pagination import paginate
 from app.models import Product, ProductVariant, StockMovement, StockReservation, User, Warehouse, WarehouseStock
 from app.schemas.inventory import StockMovementOut
+from app.schemas.bulk import BulkDelete, BulkDeleteResult
 from app.schemas.pagination import PaginatedResponse
 from app.schemas.warehouse import (
     MAX_STOCK_QUANTITY,
@@ -433,18 +434,9 @@ def adjust_stock(
     )
 
 
-@router.delete("/{warehouse_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_warehouse(
-    warehouse_id: str,
-    user: User = Depends(_delete),
-    _unlocked: User = Depends(require_unlocked_org),
-    db: Session = Depends(get_db),
-) -> None:
-    """Remove a warehouse. Refused while it still holds stock or has open
-    reservations, and the firm's default cannot be deleted — deleting either would
-    silently lose a stock position."""
-    org_id = _org_id(user)
-    warehouse = _owned(db, warehouse_id, org_id)
+def _check_warehouse_deletable(db: Session, warehouse: Warehouse) -> None:
+    """Refused while it still holds stock or has open reservations, and the firm's
+    default cannot be deleted -- deleting either would silently lose a stock position."""
     if warehouse.is_default:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -458,20 +450,53 @@ def delete_warehouse(
     if holding:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"{holding} item(s) still hold stock here. Move or write them off first.",
+            detail=f"{holding} item(s) still hold stock in '{warehouse.name}'. Move or write them off first.",
         )
     open_holds = (
         db.query(StockReservation)
-        .filter(
-            StockReservation.warehouse_id == warehouse.id, StockReservation.status == "active"
-        )
+        .filter(StockReservation.warehouse_id == warehouse.id, StockReservation.status == "active")
         .count()
     )
     if open_holds:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"{open_holds} open reservation(s) point here. Cancel or fulfil those orders first.",
+            detail=f"{open_holds} open reservation(s) point to '{warehouse.name}'. Cancel or fulfil those orders first.",
         )
+
+
+@router.post("/bulk-delete", response_model=BulkDeleteResult)
+@router.delete("/bulk-delete", response_model=BulkDeleteResult)
+def bulk_delete_warehouses(
+    payload: BulkDelete,
+    user: User = Depends(_delete),
+    _unlocked: User = Depends(require_unlocked_org),
+    db: Session = Depends(get_db),
+) -> BulkDeleteResult:
+    """Delete several warehouses at once (1-100 ids). All or nothing: each must be this
+    firm's (404), not the default (400), hold no stock and have no open reservations
+    (409) before any is deleted."""
+    org_id = _org_id(user)
+    warehouses = [_owned(db, wid, org_id) for wid in dict.fromkeys(payload.ids)]
+    for warehouse in warehouses:
+        _check_warehouse_deletable(db, warehouse)
+    for warehouse in warehouses:
+        db.delete(warehouse)
+    db.commit()
+    return BulkDeleteResult(deleted=len(warehouses))
+
+
+@router.delete("/{warehouse_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_warehouse(
+    warehouse_id: str,
+    user: User = Depends(_delete),
+    _unlocked: User = Depends(require_unlocked_org),
+    db: Session = Depends(get_db),
+) -> None:
+    """Remove a warehouse. Refused while it still holds stock or has open
+    reservations, and the firm's default cannot be deleted — deleting either would
+    silently lose a stock position."""
+    warehouse = _owned(db, warehouse_id, _org_id(user))
+    _check_warehouse_deletable(db, warehouse)
     db.delete(warehouse)
     db.commit()
 

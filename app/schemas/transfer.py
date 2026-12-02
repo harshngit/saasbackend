@@ -64,3 +64,13 @@ class WarehouseTransferCreate(BaseModel):
     destination_warehouse_id: str
     items: list[WarehouseTransferItemIn] = Field(min_length=1)
     notes: str | None = Field(default=None, max_length=500)
+
+
+class WarehouseTransferUpdate(BaseModel):
+    """Edit a DRAFT transfer. Only the fields you send change; `items`, when sent,
+    replaces the whole item list."""
+
+    source_warehouse_id: str | None = None
+    destination_warehouse_id: str | None = None
+    items: list[WarehouseTransferItemIn] | None = Field(default=None, min_length=1)
+    notes: str | None = Field(default=None, max_length=500)

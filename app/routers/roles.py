@@ -7,6 +7,7 @@ from app.core.deps import require_entitlement, require_system_role, require_unlo
 from app.core.permissions import catalog, normalize_permissions
 from app.models import Role, SystemRole, User
 from app.schemas.role import RoleCreate, RoleOut, RoleUpdate
+from app.schemas.bulk import BulkDelete, BulkDeleteResult
 from app.services import org_service, role_service
 
 router = APIRouter(
@@ -129,6 +130,39 @@ def update_role(
     return _out(db, role)
 
 
+def _check_role_deletable(db: Session, role: Role) -> None:
+    if role.is_default:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Default roles cannot be deleted (you can edit their permissions instead)",
+        )
+    assigned = db.query(func.count(User.id)).filter(User.role_id == role.id).scalar() or 0
+    if assigned > 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot delete '{role.name}': {assigned} user(s) are assigned to this role. Reassign them first.",
+        )
+
+
+@router.post("/bulk-delete", dependencies=[Depends(require_unlocked_org)], response_model=BulkDeleteResult)
+@router.delete("/bulk-delete", dependencies=[Depends(require_unlocked_org)], response_model=BulkDeleteResult)
+def bulk_delete_roles(
+    payload: BulkDelete,
+    admin: User = Depends(_ADMIN),
+    db: Session = Depends(get_db),
+) -> BulkDeleteResult:
+    """Admin only: delete several custom roles at once (1-100 ids). All or nothing:
+    every id must be a role of this firm (404), not a default role (400) and held by
+    no user (400) before any is deleted."""
+    roles = [_get_owned_role(db, rid, admin) for rid in dict.fromkeys(payload.ids)]
+    for role in roles:
+        _check_role_deletable(db, role)
+    for role in roles:
+        db.delete(role)
+    db.commit()
+    return BulkDeleteResult(deleted=len(roles))
+
+
 @router.delete("/{role_id}", dependencies=[Depends(require_unlocked_org)], status_code=status.HTTP_204_NO_CONTENT)
 def delete_role(
     role_id: str,
@@ -139,16 +173,6 @@ def delete_role(
     permissions instead), and a role still held by staff is refused — reassign
     those users first."""
     role = _get_owned_role(db, role_id, admin)
-    if role.is_default:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Default roles cannot be deleted (you can edit their permissions instead)",
-        )
-    assigned = db.query(func.count(User.id)).filter(User.role_id == role.id).scalar() or 0
-    if assigned > 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Cannot delete: {assigned} user(s) are assigned to this role. Reassign them first.",
-        )
+    _check_role_deletable(db, role)
     db.delete(role)
     db.commit()

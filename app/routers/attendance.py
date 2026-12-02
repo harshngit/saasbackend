@@ -16,7 +16,7 @@ from app.core.deps import (
 from app.core.pagination import paginate
 from app.core.sorting import apply_sorting
 from app.models import ATTENDANCE_TYPES, Attendance, SystemRole, User
-from app.schemas.attendance import AttendanceOut, CheckInBody
+from app.schemas.attendance import AttendanceAdminCreate, AttendanceCorrection, AttendanceOut, CheckInBody
 from app.schemas.pagination import PaginatedResponse
 
 
@@ -145,3 +145,79 @@ def all_attendance(
         secondary_key=Attendance.id.desc(),
     )
     return paginate(query, page=page, page_size=page_size)
+
+
+# ------------------------------ Admin corrections ------------------------------
+_CHECKPOINTS = ("office_check_in", "departure", "return_to_office", "final_check_out")
+
+
+def _validate_checkpoints(row: Attendance) -> None:
+    """office_check_in must exist before any later checkpoint, and the times that are
+    set must run in order: check-in <= departure <= return <= final check-out."""
+    times = [(name, getattr(row, name)) for name in _CHECKPOINTS]
+    if row.office_check_in is None and any(t is not None for _, t in times[1:]):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="office_check_in is required before any other checkpoint")
+    previous = None
+    for name, value in times:
+        if value is None:
+            continue
+        value = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        if previous is not None and value < previous[1]:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail=f"'{name}' cannot be earlier than '{previous[0]}'")
+        previous = (name, value)
+
+
+def _owned_attendance(db: Session, attendance_id: str, admin: User) -> Attendance:
+    row = db.get(Attendance, attendance_id)
+    if row is None or row.organization_id != admin.organization_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Attendance record not found")
+    return row
+
+
+@router.post("", dependencies=[Depends(require_unlocked_org)], response_model=AttendanceOut,
+             status_code=status.HTTP_201_CREATED)
+def admin_create_attendance(
+    payload: AttendanceAdminCreate, admin: User = Depends(_ADMIN), db: Session = Depends(get_db)
+) -> Attendance:
+    """Admin only: record a day a staff member of this firm missed. 409 when that
+    user already has a row for the day (edit it with PATCH instead)."""
+    target = db.get(User, payload.user_id)
+    if target is None or target.organization_id != admin.organization_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found in this firm")
+    if db.query(Attendance.id).filter(Attendance.user_id == target.id, Attendance.day == payload.date).first():
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="Attendance for this user and date already exists. Edit it instead.")
+    row = Attendance(organization_id=admin.organization_id, user_id=target.id, day=payload.date)
+    for name in _CHECKPOINTS:
+        setattr(row, name, getattr(payload, name))
+    _validate_checkpoints(row)
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+@router.patch("/{attendance_id}", dependencies=[Depends(require_unlocked_org)], response_model=AttendanceOut)
+def admin_correct_attendance(
+    attendance_id: str, payload: AttendanceCorrection, admin: User = Depends(_ADMIN), db: Session = Depends(get_db)
+) -> Attendance:
+    """Admin only: correct a day's checkpoint times (send null to clear one)."""
+    row = _owned_attendance(db, attendance_id, admin)
+    for name, value in payload.model_dump(exclude_unset=True).items():
+        setattr(row, name, value)
+    _validate_checkpoints(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+@router.delete("/{attendance_id}", dependencies=[Depends(require_unlocked_org)],
+               status_code=status.HTTP_204_NO_CONTENT)
+def admin_delete_attendance(
+    attendance_id: str, admin: User = Depends(_ADMIN), db: Session = Depends(get_db)
+) -> None:
+    """Admin only: delete one day's attendance record."""
+    db.delete(_owned_attendance(db, attendance_id, admin))
+    db.commit()
