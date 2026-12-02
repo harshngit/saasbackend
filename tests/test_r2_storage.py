@@ -29,6 +29,13 @@ from app.models import (
     Customer, CustomerDocument, Organization, OrganizationStorageUsage, Quotation, StoredFile, User, UserRole,
 )
 
+
+@pytest.fixture(autouse=True)
+def _skip_content_sniffing(monkeypatch):
+    # These tests are about where bytes are stored, using short placeholder payloads;
+    # whether the bytes are a real PNG is covered by test_launch_inventory_integrity.
+    monkeypatch.setattr(files_module, "check_content_matches_type", lambda *a, **k: None)
+
 client = TestClient(app)
 
 

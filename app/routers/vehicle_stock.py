@@ -6,6 +6,7 @@ from sqlalchemy import update as sa_update
 from sqlalchemy.orm import Session
 
 from app.core import scoping
+from app.core.locking import lock_owned
 from app.core.database import get_db
 from app.core.deps import require_entitlement, require_permission, require_unlocked_org
 from app.core.sorting import apply_sorting
@@ -565,6 +566,9 @@ def record_returns(
     """Record actual returned stock at the end of the day. Closes the loading session."""
     org_id = _org_id(user)
     loading = _owned(db, id, org_id, user)
+    # Row-lock and re-read before the status check: two end-of-day submissions at once
+    # must not both return the stock to the warehouse.
+    loading = lock_owned(db, VehicleLoading, loading.id, org_id)
     if loading.status != "active":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Loading session is not active")
     # A submitted / approved Day-End freezes that day's vehicle stock: refuse before any write.

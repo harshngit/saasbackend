@@ -1,6 +1,8 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.core.text_rules import clean_code, clean_name
 
 
 class WarehouseOut(BaseModel):
@@ -42,6 +44,16 @@ class WarehouseCreate(BaseModel):
         default=False, description="Making one default clears the flag on the previous one")
     is_active: bool = True
 
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v: str) -> str:
+        return clean_name(v, "Warehouse name")
+
+    @field_validator("code")
+    @classmethod
+    def _code(cls, v: str | None) -> str | None:
+        return clean_code(v)  # blank -> None -> auto-assigned
+
 
 class WarehouseUpdate(BaseModel):
     """Partial update — only the fields you send change."""
@@ -59,6 +71,21 @@ class WarehouseUpdate(BaseModel):
     notes: str | None = Field(default=None, max_length=1000)
     is_default: bool | None = None
     is_active: bool | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v: str | None) -> str | None:
+        if v is None:
+            raise ValueError("Warehouse name cannot be blank")
+        return clean_name(v, "Warehouse name")
+
+    @field_validator("code")
+    @classmethod
+    def _code(cls, v: str | None) -> str | None:
+        cleaned = clean_code(v)
+        if cleaned is None:
+            raise ValueError("Warehouse code cannot be blank")
+        return cleaned
 
 
 class StockRow(BaseModel):
@@ -93,6 +120,12 @@ class BatchIn(BaseModel):
     mrp: float | None = None
 
 
+# The largest single stock movement accepted. Stock quantities are whole units and the
+# ledger column (stock_movements.quantity) is a 32-bit integer, so anything near 2^31
+# would overflow it (a 500); one billion is far beyond any real movement.
+MAX_STOCK_QUANTITY = 1_000_000_000
+
+
 class StockAdjustment(BaseModel):
     """A manual correction — a stock take, a write-off, an opening balance, goods received.
 
@@ -103,7 +136,9 @@ class StockAdjustment(BaseModel):
 
     product_id: str
     variant_id: str | None = None
-    quantity: float = Field(description="Signed: positive adds, negative removes")
+    quantity: int = Field(
+        ge=-MAX_STOCK_QUANTITY, le=MAX_STOCK_QUANTITY,
+        description="Signed whole number: positive adds, negative removes; never 0")
     movement_type: str = Field(
         default="adjustment",
         pattern="^(opening|adjustment|damaged|expired|purchase_in)$",
@@ -114,3 +149,10 @@ class StockAdjustment(BaseModel):
     serial_numbers: list[str] | None = Field(
         default=None, description="One per unit, for a serial-tracked product"
     )
+
+    @field_validator("quantity")
+    @classmethod
+    def _non_zero(cls, v: int) -> int:
+        if v == 0:
+            raise ValueError("Adjustment quantity cannot be zero")
+        return v

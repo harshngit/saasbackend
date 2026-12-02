@@ -215,9 +215,16 @@ class Organization(Base):
 
     @property
     def trial_days_left(self) -> int | None:
-        """Whole days remaining in the trial (0 if past), or None if no trial set."""
+        """Whole days remaining in the trial (0 if past), or None if no trial set.
+
+        0 whenever the firm is not on trial (active / paid, locked, suspended,
+        inactive): an old `trial_ends_at` stays stored as history, but must not read as
+        an active trial. Response-only; nothing is rewritten."""
         if self.trial_ends_at is None:
             return None
+        status_value = self.status.value if isinstance(self.status, OrganizationStatus) else self.status
+        if status_value != OrganizationStatus.TRIAL.value:
+            return 0
         end = self.trial_ends_at
         if end.tzinfo is None:
             end = end.replace(tzinfo=timezone.utc)

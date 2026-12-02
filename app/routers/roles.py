@@ -7,7 +7,7 @@ from app.core.deps import require_entitlement, require_system_role, require_unlo
 from app.core.permissions import catalog, normalize_permissions
 from app.models import Role, SystemRole, User
 from app.schemas.role import RoleCreate, RoleOut, RoleUpdate
-from app.services import role_service
+from app.services import org_service, role_service
 
 router = APIRouter(
     prefix="/roles",
@@ -71,6 +71,7 @@ def create_role(
     module with no granted action is dropped (deny-by-default). GET /roles/catalog
     lists the canonical keys.
     """
+    org_service.lock_org(db, admin.organization_id)
     if role_service.name_taken(db, admin.organization_id, payload.name):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A role with this name already exists")
 
@@ -113,6 +114,7 @@ def update_role(
     data = payload.model_dump(exclude_unset=True)
 
     if "name" in data and data["name"] != role.name:
+        org_service.lock_org(db, admin.organization_id)
         if role_service.name_taken(db, admin.organization_id, data["name"], exclude_id=role.id):
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A role with this name already exists")
         role.name = data["name"]

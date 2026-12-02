@@ -78,13 +78,14 @@ def test_variant_sku_persists_separately_from_product_sku(ctx, db_session: Sessi
     assert _variant(detail, "Small")["variant_code"] != "HAV-BAT-20W-S2"
 
 
-def test_repeated_variant_skus_keep_existing_behaviour(ctx):
-    # SKU had no uniqueness rule before this change and still has none.
+def test_repeated_variant_skus_refused(ctx):
+    # Launch hardening: SKUs are unique across the catalog, variants included.
     client, _, _ = ctx
     res = client.post("/products", json={"name": "Dup", "variations": [{"name": "a", "sku": "SAME"}, {"name": "b", "sku": "SAME"}]})
-    assert res.status_code == 201
+    assert res.status_code == 409
+    res = client.post("/products", json={"name": "Dup", "variations": [{"name": "a"}, {"name": "b"}]})
     codes = {v["variant_code"] for v in res.json()["variations"]}
-    assert len(codes) == 2  # business IDs stay unique regardless
+    assert len(codes) == 2  # business IDs stay unique
 
 
 # ---------------------------------- Pricing ----------------------------------
@@ -159,9 +160,9 @@ def test_variant_inventory_is_independent_and_totals_correctly(ctx, db_session: 
     neg = client.patch(f"/products/{product['id']}", json={"variations": [{"id": medium["id"], "name": "Medium", "inventory": -1}]})
     assert neg.status_code == 422
 
-    assert client.delete(f"/products/{product['id']}/variants/{small['id']}").status_code == 204
-    after = client.get(f"/products/{product['id']}").json()
-    assert after["total_stock"] == 10 and [v["id"] for v in after["variations"]] == [medium["id"]]
+    # Opening stock is a real "opening" movement now, so the variant has stock history
+    # and cannot be deleted (409, like any variant in use).
+    assert client.delete(f"/products/{product['id']}/variants/{small['id']}").status_code == 409
 
 
 # --------------------------- Stock is not edited via PATCH ---------------------------
@@ -191,12 +192,15 @@ def _with_warehouse_stock(db_session: Session, org: Organization, product_id: st
 
 def test_product_stock_is_set_on_create_and_not_by_patch(ctx, db_session: Session):
     client, org, _ = ctx
-    created = client.post("/products", json={"name": "Counted", "total_inventory": 10})
-    assert created.status_code == 201 and created.json()["total_inventory"] == 10  # opening stock kept
+    # total_inventory in the create payload is ignored; opening_stock posts a real movement.
+    ignored = client.post("/products", json={"name": "Ignored", "total_inventory": 10})
+    assert ignored.status_code == 201 and ignored.json()["total_inventory"] == 0
+    created = client.post("/products", json={"name": "Counted", "opening_stock": 10})
+    assert created.status_code == 201 and created.json()["total_inventory"] == 10
     product_id = created.json()["id"]
-    warehouse = _with_warehouse_stock(db_session, org, product_id)  # the first movement adopts the opening stock
+    warehouse = _with_warehouse_stock(db_session, org, product_id)
     before = _stock_state(db_session, product_id)
-    assert before[0] == 12 and before[2][0][2] == 12 and before[3] == 1
+    assert before[0] == 12 and before[2][0][2] == 12 and before[3] == 2
 
     for value in (500, 0, None):
         res = client.patch(f"/products/{product_id}", json={"total_inventory": value})
@@ -219,7 +223,7 @@ def test_product_stock_is_set_on_create_and_not_by_patch(ctx, db_session: Sessio
                       json={"product_id": product_id, "quantity": 3, "movement_type": "adjustment"})
     assert res.status_code in (200, 201), res.text
     after = _stock_state(db_session, product_id)
-    assert after[0] == 15 and sum(row[2] for row in after[2]) == 15 and after[3] == 2
+    assert after[0] == 15 and sum(row[2] for row in after[2]) == 15 and after[3] == 3
 
 
 def test_existing_variant_stock_is_not_edited_by_patch(ctx, db_session: Session):

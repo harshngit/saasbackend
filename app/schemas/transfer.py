@@ -5,7 +5,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 class WarehouseTransferItemIn(BaseModel):
     product_id: str
     variant_id: str | None = None
-    quantity: int = Field(gt=0, description="Quantity must be greater than zero")
+    # Whole units, 1..MAX_STOCK_QUANTITY (decimals / zero / negatives are 422). A draft
+    # may ask for more than is free today -- nothing moves until dispatch, which rechecks
+    # the source stock under a row lock and refuses a shortfall.
+    quantity: int = Field(gt=0, le=1_000_000_000, description="Quantity must be greater than zero")
 
     @field_validator("variant_id", mode="before")
     @classmethod

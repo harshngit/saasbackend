@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -52,7 +52,9 @@ def create_brand(
     db: Session = Depends(get_db),
 ) -> Brand:
     org_id = _org_id(user)
-    if db.query(Brand).filter(Brand.organization_id == org_id, Brand.name == payload.name).first():
+    if db.query(Brand).filter(
+        Brand.organization_id == org_id, func.lower(func.trim(Brand.name)) == payload.name.lower()
+    ).first():  # case-insensitive, like SKUs and category names
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A brand with this name already exists")
     brand = Brand(organization_id=org_id, **payload.model_dump())
     db.add(brand)
@@ -131,7 +133,8 @@ def update_brand(
     data = payload.model_dump(exclude_unset=True)
     if "name" in data and data["name"] != brand.name:
         if db.query(Brand).filter(
-            Brand.organization_id == org_id, Brand.name == data["name"], Brand.id != brand.id
+            Brand.organization_id == org_id, func.lower(func.trim(Brand.name)) == data["name"].lower(),
+            Brand.id != brand.id,
         ).first():
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A brand with this name already exists")
     for field, value in data.items():

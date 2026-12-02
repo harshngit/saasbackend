@@ -359,7 +359,7 @@ def test_staff_numbers_unique_across_firms_on_create_and_update(no_plan_limits):
     assert client.patch(f"/users/{staff_b}", headers=_auth(admin_b),
                         json={"contact_information": {"mobile_number": f"0{other}"}}).status_code == 200
     row = _row(staff_b)
-    assert row.phone == f"0{other}"  # stored as entered, never rewritten
+    assert row.phone == f"+91{other}"  # staff mobiles are stored in canonical form (launch hardening)
     assert row.staff_phone_e164 == f"+91{other}"
 
     # A legacy duplicate can still be edited, as long as its number is not touched

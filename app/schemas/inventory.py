@@ -73,7 +73,8 @@ class StockAdjustmentCreate(BaseModel):
     product_id: str
     variant_id: str | None = None
     movement_type: str = Field(description="opening/purchase_in/sale_out/delivery_out/sales_return/purchase_return/damaged/expired/adjustment")
-    quantity: int = Field(description="signed: positive adds stock, negative removes")
+    quantity: int = Field(ge=-1_000_000_000, le=1_000_000_000,
+                          description="signed whole number: positive adds stock, negative removes")
     note: str | None = None
 
     @field_validator("movement_type")
@@ -100,7 +101,7 @@ class SetStock(BaseModel):
     """Set a product/variant's stock to an exact number (records the delta)."""
 
     variant_id: str | None = None
-    quantity: int = Field(ge=0, description="new absolute stock level")
+    quantity: int = Field(ge=0, le=1_000_000_000, description="new absolute stock level")
     note: str | None = None
 
     @field_validator("variant_id", mode="before")

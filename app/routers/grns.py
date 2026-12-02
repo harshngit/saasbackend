@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from app.core.locking import lock_owned
 from app.core.database import get_db
 from app.core.deps import require_entitlement, require_permission, require_unlocked_org
 from app.models import (
@@ -215,6 +216,9 @@ def confirm_grn_endpoint(
     """Confirm GRN: Atomically inward accepted_qty to warehouse stock & update Purchase receiving progress."""
     org_id = _org_id(user)
     grn = _owned(db, id, org_id)
+    # Row-lock and re-read before confirm_grn checks the status: two confirmations of
+    # one GRN at once must not both inward the goods.
+    grn = lock_owned(db, GoodsReceiptNote, grn.id, org_id)
     return grn_service.confirm_grn(db, grn, org_id, user.id)
 
 

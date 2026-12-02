@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -9,6 +10,7 @@ from app.core.deps import FILTER_OPTION_READERS, require_any_permission, get_cur
 from app.schemas.options import IdNameOption
 from app.core.files import delete_replaced_file
 from app.core.pagination import paginate
+from app.core.phone import normalize_indian_mobile
 from app.core.security import hash_password
 from app.core.sorting import apply_sorting
 from app.models import LEGACY_ROLE_BY_NAME, Organization, Role, SystemRole, Team, User, VehicleLoading
@@ -49,6 +51,7 @@ from app.services import (
     employee_profile_service,
     entitlement_service,
     numbering_service,
+    org_service,
     password_service,
     role_service,
     staff_overview_service,
@@ -209,6 +212,41 @@ def _check_columns(db: Session, admin: User, values: dict, target: User | None =
         _validate_reporting_manager(db, admin, values["reporting_manager_id"], target=target)
 
 
+_INVALID_MOBILE = "Enter a valid 10-digit Indian mobile number (starting 6, 7, 8 or 9)"
+_NAME_FIELDS = ("name", "first_name", "last_name", "display_name")
+_MOBILE_CHARS = re.compile(r"[0-9+()\- ]+")
+
+
+def _clean_identity_fields(data: dict) -> None:
+    """Names and the mobile number, as staff create / edit store them.
+
+    - Names are trimmed (inner spaces collapsed); `first_name` / `last_name` /
+      `display_name` sent blank become null; `name` sent blank or only spaces is
+      refused (422) -- it is the record's label.
+    - `phone` must be a valid Indian mobile (10 digits starting 6-9; `+91`, spaces and
+      hyphens accepted) and is stored in one canonical form, `+91XXXXXXXXXX` -- the
+      same rule as OTP login, so the platform-wide duplicate check compares like with
+      like. Blank clears it.
+    """
+    for field in _NAME_FIELDS:
+        if field in data and data[field] is not None:
+            cleaned = " ".join(str(data[field]).split())
+            if not cleaned and field == "name":
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Name cannot be blank")
+            data[field] = cleaned or None
+    if "phone" in data:
+        raw = data["phone"]
+        if raw is None or not str(raw).strip():
+            data["phone"] = None
+        else:
+            # Digits and the usual separators only: libphonenumber would otherwise read
+            # letters as phone-keypad digits ("98765abc10" -> a valid number).
+            e164 = normalize_indian_mobile(str(raw)) if _MOBILE_CHARS.fullmatch(str(raw).strip()) else None
+            if e164 is None:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=_INVALID_MOBILE)
+            data["phone"] = e164
+
+
 def _composed_name(values: dict, email: str) -> str:
     """`name` is the record's label and cannot be empty, so fall back through the
     other names the body carries before settling for the email's local part."""
@@ -244,9 +282,16 @@ def create_staff(
     using the firm's `employee_id_prefix`, and `name` is composed from first +
     last name.
     """
-    _check_seat_available(db, admin.organization_id)
-
     data = payload.to_columns()
+    _clean_identity_fields(data)
+    # Only active users take a seat: an employee created inactive needs the Employees
+    # feature but no free seat. Activating them later goes through the same seat check
+    # (see update_user).
+    if data.get("status", AccountStatus.ACTIVE.value) == AccountStatus.ACTIVE.value:
+        _check_seat_available(db, admin.organization_id)
+    else:
+        org_service.lock_org(db, admin.organization_id)
+        entitlement_service.check_entitlement(db, admin.organization, "employee.staff")
     email = data.get("email")
     if not email:
         raise HTTPException(
@@ -527,6 +572,7 @@ def update_user(
     target = _owned_user(db, user_id, admin)
     data = payload.to_columns()
     data.pop("employee_id", None)
+    _clean_identity_fields(data)
     # The label and the login identifier are the two columns that cannot be empty,
     # so an explicit null for them means "leave it alone", not "erase it".
     for required in ("name", "email"):

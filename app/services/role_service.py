@@ -87,10 +87,19 @@ def backfill_user_roles(db: Session) -> None:
 
 
 def name_taken(db: Session, organization_id: str, name: str, exclude_id: str | None = None) -> bool:
-    query = db.query(Role).filter(Role.organization_id == organization_id, Role.name == name)
+    """Whether another role of this firm already has this name, ignoring case and
+    repeated / surrounding spaces: `Sales Officer`, `sales officer` and
+    ` SALES   OFFICER ` are one name (so a role assigned by name can never resolve to a
+    weaker look-alike). Other firms may use the same name. Existing look-alikes are
+    left as they are. Callers lock the firm's row first (org_service.lock_org) so two
+    concurrent creates cannot both pass."""
+    from app.core.text_rules import name_key
+
+    query = db.query(Role.name).filter(Role.organization_id == organization_id)
     if exclude_id is not None:
         query = query.filter(Role.id != exclude_id)
-    return db.query(query.exists()).scalar()
+    wanted = name_key(name)
+    return any(name_key(existing) == wanted for (existing,) in query.all())
 
 
 def get_role_in_org(db: Session, organization_id: str, role_id: str) -> Role | None:

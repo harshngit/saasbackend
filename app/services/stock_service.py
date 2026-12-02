@@ -168,7 +168,8 @@ def lock_stock_items(
     Deduplicates items, ensures each WarehouseStock row exists physically, sorts
     deterministically by (warehouse_id, product_id, variant_id or "") to eliminate
     PostgreSQL deadlocks across concurrent multi-item transactions, and locks each row
-    using .with_for_update(nowait=False).
+    using .with_for_update(nowait=False), re-reading it (populate_existing) so the caller
+    sees the committed figures.
     """
     if not warehouse_id or not items:
         return []
@@ -209,6 +210,7 @@ def lock_stock_items(
         .options(lazyload(WarehouseStock.warehouse))
         .order_by(WarehouseStock.product_id, WarehouseStock.variant_id)
         .with_for_update(nowait=False)
+        .populate_existing()  # the committed figures, never a stale copy from this session
         .all()
     )
     by_pair = {(r.product_id, r.variant_id): r for r in existing if (r.product_id, r.variant_id) in wanted}
@@ -229,6 +231,7 @@ def lock_stock_items(
             )
             .options(lazyload(WarehouseStock.warehouse))
             .with_for_update(nowait=False)
+            .populate_existing()  # the committed figures, never a stale copy from this session
         )
         row = query.first()
         if row is not None:

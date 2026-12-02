@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, lazyload
 
 from app.core.config import settings
 from app.models import BillingCycle, Organization, OrganizationStatus, Plan, UpgradeStatus
@@ -220,3 +220,22 @@ def set_status(db: Session, org: Organization, status: OrganizationStatus) -> Or
     db.commit()
     db.refresh(org)
     return org
+
+
+def lock_org(db: Session, organization_id: str) -> Organization | None:
+    """Row-lock the firm (SELECT ... FOR UPDATE on PostgreSQL; a no-op on SQLite) until
+    this transaction ends.
+
+    Used where a per-firm uniqueness rule (warehouse name/code, role name, SKU) is
+    checked in code because the database has no case-insensitive unique index for it:
+    two requests creating look-alikes at the same moment are serialized, and the second
+    one's duplicate check sees the first one's committed row.
+    """
+    return (
+        db.query(Organization)
+        .filter(Organization.id == organization_id)
+        .options(lazyload("*"))
+        .with_for_update(of=Organization)
+        .populate_existing()
+        .first()
+    )
