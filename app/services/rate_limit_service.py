@@ -25,6 +25,13 @@ OTP_SEND_IP: Rules = ((30, timedelta(hours=1)),)
 OTP_VERIFY_FAILURES_PHONE: Rules = ((5, timedelta(minutes=15)),)
 RESET_REQUEST_EMAIL: Rules = ((3, timedelta(minutes=15)), (10, timedelta(days=1)))
 RESET_REQUEST_IP: Rules = ((10, timedelta(hours=1)),)
+# Password login, counted on FAILED attempts only (wrong password and unknown email
+# alike). Per client IP + email: 5 in 15 minutes, the 6th try is 429 until the oldest
+# failure leaves the window. Per client IP across all emails: 30 in 15 minutes, against
+# one address spraying many accounts (loose enough for an office behind one NAT).
+LOGIN_FAILURES_IP_EMAIL: Rules = ((5, timedelta(minutes=15)),)
+LOGIN_FAILURES_IP: Rules = ((30, timedelta(minutes=15)),)
+LOGIN_RETRY_AFTER_SECONDS = int(LOGIN_FAILURES_IP_EMAIL[0][1].total_seconds())
 EMAIL_TEST_USER: Rules = ((5, timedelta(hours=1)),)
 # Support tickets: per organization (shared by all its users), rolling 24 hours.
 SUPPORT_TICKET_ORG: Rules = ((10, timedelta(days=1)),)
@@ -86,3 +93,11 @@ def record(db: Session, scope: str, key: str) -> None:
     )
     db.add(AuthRateLimitEvent(scope=scope, key_hash=_hash(scope, key), created_at=now))
     db.flush()
+
+
+def clear(db: Session, scope: str, key: str) -> None:
+    """Forget every event for (scope, key) -- e.g. a successful login resets its failure
+    count, so earlier typos do not linger. Not committed."""
+    db.query(AuthRateLimitEvent).filter(
+        AuthRateLimitEvent.scope == scope, AuthRateLimitEvent.key_hash == _hash(scope, key)
+    ).delete(synchronize_session=False)

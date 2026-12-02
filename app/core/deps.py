@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
 from app.core.security import ACCESS_TOKEN, decode_token
-from app.models import LOCKED_STATUSES, Role, SystemRole, User, UserRole
+from app.models import LOCKED_STATUSES, OrganizationStatus, Role, SystemRole, User, UserRole
 from app.services import org_service
 
 bearer_scheme = HTTPBearer(auto_error=True)
@@ -63,10 +63,24 @@ def ensure_org_unlocked(db: Session, user: User) -> None:
         return
     org = org_service.apply_trial_expiry(db, user.organization)
     if org is not None and org.status in LOCKED_STATUSES:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Your trial has expired. Please upgrade your plan to continue.",
-        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=org_blocked_message(org.status))
+
+
+# What a blocked organization is told. Kept as plain strings (the shape clients already
+# read); only the wording differs, so a suspended or deactivated firm is not told to
+# upgrade a plan that would not unblock it.
+ORG_LOCKED_MESSAGE = "Your trial has expired. Please upgrade your plan to continue."
+ORG_SUSPENDED_MESSAGE = "Your organization is suspended. Please contact support."
+ORG_INACTIVE_MESSAGE = "Your organization is inactive. Please contact support."
+
+
+def org_blocked_message(org_status) -> str:  # noqa: ANN001 -- enum member or raw string
+    value = getattr(org_status, "value", org_status)
+    if value == OrganizationStatus.SUSPENDED.value:
+        return ORG_SUSPENDED_MESSAGE
+    if value == OrganizationStatus.INACTIVE.value:
+        return ORG_INACTIVE_MESSAGE
+    return ORG_LOCKED_MESSAGE
 
 
 def require_system_role(*roles: SystemRole) -> Callable[[User], User]:

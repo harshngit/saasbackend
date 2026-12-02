@@ -1,5 +1,6 @@
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
+from app.core.password_policy import validate_new_password
 from app.models.enums import UserRole
 from app.schemas.employee_profile import OptionalDate, OptionalEmail
 from app.schemas.organization import OrganizationOut
@@ -30,6 +31,11 @@ class OrganizationRegistrationFields(BaseModel):
     # --- Owner (Admin) account ---
     admin_name: str = Field(min_length=1, max_length=150)
     password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def _password_policy(cls, v: str) -> str:
+        return validate_new_password(v)
 
 
 class RegisterOrganization(OrganizationRegistrationFields):
@@ -180,6 +186,11 @@ class ResetPasswordRequest(BaseModel):
     # Optional: when sent it must equal new_password (the form also checks this).
     confirm_password: str | None = Field(default=None, max_length=128)
 
+    @field_validator("new_password")
+    @classmethod
+    def _password_policy(cls, v: str) -> str:
+        return validate_new_password(v)
+
     @model_validator(mode="after")
     def _passwords_match(self) -> "ResetPasswordRequest":
         if self.confirm_password is not None and self.confirm_password != self.new_password:
@@ -190,6 +201,11 @@ class ResetPasswordRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(min_length=1, max_length=128)
     new_password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def _password_policy(cls, v: str) -> str:
+        return validate_new_password(v)
 
 
 class ProfileSelfUpdate(BaseModel):

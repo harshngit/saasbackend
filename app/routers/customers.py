@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session, lazyload, selectinload
 
 from app.core.database import get_db
 from app.core import scoping
-from app.core.deps import require_entitlement, require_permission, require_unlocked_org
+from app.core.deps import get_current_user, has_permission, require_entitlement, require_permission, require_unlocked_org
 from app.core.files import content_disposition, delete_replaced_file, get_bytes, safe_filename, save_upload
 from app.models import Customer, CustomerDocument, CustomerPayment, DeliveryCollection, Invoice, StoredFile, User
 from app.schemas.customer_payment_lists import CollectedPaymentsOut, PendingPaymentsOut
@@ -55,6 +55,23 @@ _delete = require_permission("customers", "delete")
 _pay_view = require_permission("payments", "view")
 _pay_create = require_permission("payments", "create")
 _pay_delete = require_permission("payments", "delete")
+
+
+def _customer_account_view(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> User:
+    """Read one customer's payment history and ledger (Customer Detail).
+
+    Open to `payments.view` (unchanged), and also to a role that may both see the
+    customer and its orders (`customers.view` + `sales_orders.view`, e.g. the default
+    Sales Officer) -- read-only, one customer at a time, and only a customer the user
+    may see (_owned_customer applies the role's data scope). It deliberately does not
+    hand such roles `payments.view`, which would also open cash reconciliation and
+    supplier payments. Delivery Partner (no sales_orders.view) is unchanged.
+    """
+    if has_permission(db, user, "payments", "view") or (
+        has_permission(db, user, "customers", "view") and has_permission(db, user, "sales_orders", "view")
+    ):
+        return user
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You don't have permission to view payments")
 
 
 def _org_id(user: User) -> str:
@@ -437,7 +454,7 @@ def customer_ledger(
     customer_id: str,
     date_from: str | None = Query(default=None, description="Start date filter (YYYY-MM-DD)"),
     date_to: str | None = Query(default=None, description="End date filter (YYYY-MM-DD)"),
-    user: User = Depends(_pay_view),
+    user: User = Depends(_customer_account_view),
     db: Session = Depends(get_db),
 ) -> CustomerLedger:
     """The customer's account statement: summary, ageing, and chronologically computed transactions.
@@ -457,7 +474,7 @@ def customer_ledger(
 
 @router.get("/{customer_id}/payments", response_model=list[CustomerPaymentOut])
 def list_customer_payments(
-    customer_id: str, user: User = Depends(_pay_view), db: Session = Depends(get_db)
+    customer_id: str, user: User = Depends(_customer_account_view), db: Session = Depends(get_db)
 ) -> list[CustomerPayment | dict]:
     """The customer's payments, newest first, plus field collections (mobile / delivery
     partner) still waiting for an accountant: those have status "awaiting_reconciliation"

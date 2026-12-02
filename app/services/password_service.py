@@ -36,6 +36,22 @@ def create_reset_token(db: Session, user: User) -> str:
     return raw
 
 
+def simulate_reset_token(db: Session) -> None:
+    """The forgot-password path for an address with no active account: the same steps
+    as create_reset_token -- a random token and its hash, the "retire earlier links"
+    UPDATE, one more statement in place of the INSERT, and a commit -- so both paths
+    cost the same number of database round trips and nothing is written. Without it an
+    unknown address would answer measurably faster and give itself away."""
+    key_hash = _hash(secrets.token_urlsafe(32))
+    db.execute(
+        sa_update(PasswordResetToken)
+        .where(PasswordResetToken.token_hash == key_hash, PasswordResetToken.used.is_(False))
+        .values(used=True)
+    )
+    db.query(PasswordResetToken.id).filter(PasswordResetToken.token_hash == key_hash).first()
+    db.commit()
+
+
 def consume_reset_token(db: Session, raw_token: str) -> User | None:
     """Validate a reset token and mark it used. Returns the user, or None if invalid.
 
