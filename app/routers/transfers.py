@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, lazyload
 
 from app.core.database import get_db
 from app.core.deps import require_entitlement, require_permission, require_unlocked_org
@@ -53,6 +53,30 @@ def _next_transfer_number(db: Session, org_id: str) -> str:
 def _owned_transfer(db: Session, transfer_id: str, org_id: str) -> WarehouseTransfer:
     transfer = db.get(WarehouseTransfer, transfer_id)
     if transfer is None or transfer.organization_id != org_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Warehouse transfer not found"
+        )
+    return transfer
+
+
+def _locked_transfer(db: Session, transfer_id: str, org_id: str) -> WarehouseTransfer:
+    """The transfer, row-locked (SELECT ... FOR UPDATE) for the rest of this transaction
+    and re-read from the database (populate_existing), so its status is the committed
+    one -- not what an earlier read in this session saw.
+
+    Dispatch and receive take this lock first: of two concurrent requests for one
+    transfer the second waits until the first commits, then sees the new status and is
+    refused (400, as a sequential repeat always was), so stock can only ever move once.
+    """
+    transfer = (
+        db.query(WarehouseTransfer)
+        .filter(WarehouseTransfer.id == transfer_id, WarehouseTransfer.organization_id == org_id)
+        .options(lazyload("*"))  # eager-joined relationships stay out of the locking SELECT
+        .with_for_update(of=WarehouseTransfer)
+        .populate_existing()
+        .first()
+    )
+    if transfer is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Warehouse transfer not found"
         )
@@ -210,7 +234,7 @@ def dispatch_transfer(
     Destination stock remains unchanged.
     """
     org_id = _org_id(user)
-    transfer = _owned_transfer(db, id, org_id)
+    transfer = _locked_transfer(db, id, org_id)
 
     if transfer.status != "draft":
         raise HTTPException(
@@ -220,8 +244,20 @@ def dispatch_transfer(
 
     source_wh = stock_service.owned_warehouse(db, transfer.source_warehouse_id, org_id, require_active=True)
     dest_wh = stock_service.owned_warehouse(db, transfer.destination_warehouse_id, org_id, require_active=True)
+    if source_wh is None or dest_wh is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The source or destination warehouse is no longer active",
+        )
 
-    # 1. Validate available stock for all items
+    # 1. Lock the source stock rows first (deterministic order), so the check below
+    #    reads figures no other request can change before this one commits.
+    stock_service.lock_stock_items(
+        db, org_id, source_wh.id,
+        [{"product_id": i.product_id, "variant_id": i.variant_id} for i in transfer.items]
+    )
+
+    # 2. Validate available stock for all items, under the lock
     for item in transfer.items:
         free_stock = stock_service.available(db, source_wh.id, item.product_id, item.variant_id)
         if item.quantity > free_stock:
@@ -231,12 +267,6 @@ def dispatch_transfer(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Insufficient available stock for '{p_name}' at source warehouse (requested {item.quantity}, available {free_stock})",
             )
-
-    # 2. Lock stock rows deterministically
-    stock_service.lock_stock_items(
-        db, org_id, source_wh.id,
-        [{"product_id": i.product_id, "variant_id": i.variant_id} for i in transfer.items]
-    )
 
     # 3. Deduct stock from source warehouse
     for item in transfer.items:
@@ -273,7 +303,7 @@ def receive_transfer(
     Credits stock to destination warehouse and logs transfer_in stock movement.
     """
     org_id = _org_id(user)
-    transfer = _owned_transfer(db, id, org_id)
+    transfer = _locked_transfer(db, id, org_id)
 
     if transfer.status != "in_transit":
         raise HTTPException(
@@ -282,6 +312,10 @@ def receive_transfer(
         )
 
     dest_wh = stock_service.owned_warehouse(db, transfer.destination_warehouse_id, org_id, require_active=True)
+    if dest_wh is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="The destination warehouse is no longer active"
+        )
 
     # Lock stock rows at destination
     stock_service.lock_stock_items(
@@ -324,7 +358,7 @@ def cancel_transfer(
     Only draft transfers can be cancelled. In-transit and received transfers cannot be cancelled.
     """
     org_id = _org_id(user)
-    transfer = _owned_transfer(db, id, org_id)
+    transfer = _locked_transfer(db, id, org_id)  # a cancel racing a dispatch: only one wins
 
     if transfer.status != "draft":
         raise HTTPException(

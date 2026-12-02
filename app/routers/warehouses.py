@@ -16,13 +16,15 @@ from app.models import Product, ProductVariant, StockMovement, StockReservation,
 from app.schemas.inventory import StockMovementOut
 from app.schemas.pagination import PaginatedResponse
 from app.schemas.warehouse import (
+    MAX_STOCK_QUANTITY,
     StockAdjustment,
     StockRow,
     WarehouseCreate,
     WarehouseOut,
     WarehouseUpdate,
 )
-from app.services import entitlement_service, stock_service
+from app.core.text_rules import code_key, name_key
+from app.services import entitlement_service, org_service, stock_service
 from app.services.tracking_service import TrackingError
 
 router = APIRouter(
@@ -62,6 +64,33 @@ def _next_code(db: Session, org_id: str) -> str:
     return f"WH-{number:03d}"
 
 
+def _check_identity(
+    db: Session, org_id: str, name: str | None, code: str | None, exclude_id: str | None = None
+) -> None:
+    """409 when another warehouse of this firm already has this name or code, compared
+    trimmed and case-insensitively (names also ignore repeated spaces) -- so `Main`,
+    `main` and ` MAIN ` are one warehouse, and a stock adjustment can never be aimed at
+    a look-alike. Other firms may use the same name or code.
+
+    There is no case-insensitive unique index behind this (adding one would need a
+    migration, and could fail on existing look-alike rows), so callers lock the firm's
+    row first (org_service.lock_org): concurrent creates/renames are serialized and the
+    second sees the first. Existing duplicates are left as they are.
+    """
+    rows = db.query(Warehouse.id, Warehouse.name, Warehouse.code).filter(Warehouse.organization_id == org_id)
+    if exclude_id is not None:
+        rows = rows.filter(Warehouse.id != exclude_id)
+    for _id, other_name, other_code in rows.all():
+        if name is not None and name_key(other_name) == name_key(name):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="A warehouse with this name already exists"
+            )
+        if code is not None and code_key(other_code) == code_key(code):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="A warehouse with this code already exists"
+            )
+
+
 def _clear_other_defaults(db: Session, org_id: str, keep_id: str | None) -> None:
     """Exactly one warehouse per firm is the default."""
     for other in db.query(Warehouse).filter(
@@ -96,16 +125,12 @@ def create_warehouse(
     db: Session = Depends(get_db),
 ) -> Warehouse:
     org_id = _org_id(user)
+    org_service.lock_org(db, org_id)  # serializes look-alike creates (see _check_identity)
     wh_count = db.query(Warehouse).filter(Warehouse.organization_id == org_id).count()
     entitlement_service.check_limit(db, user.organization, "max_warehouses", wh_count)
 
     code = payload.code or _next_code(db, org_id)
-    if db.query(Warehouse).filter(
-        Warehouse.organization_id == org_id, Warehouse.code == code
-    ).first():
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT, detail="A warehouse with this code already exists"
-        )
+    _check_identity(db, org_id, payload.name, code)
     warehouse = Warehouse(
         organization_id=org_id,
         **payload.model_dump(exclude={"code"}),
@@ -300,16 +325,9 @@ def update_warehouse(
     org_id = _org_id(user)
     warehouse = _owned(db, warehouse_id, org_id)
     data = payload.model_dump(exclude_unset=True)
-    if data.get("code") and data["code"] != warehouse.code:
-        if db.query(Warehouse).filter(
-            Warehouse.organization_id == org_id,
-            Warehouse.code == data["code"],
-            Warehouse.id != warehouse.id,
-        ).first():
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="A warehouse with this code already exists",
-            )
+    if "name" in data or "code" in data:
+        org_service.lock_org(db, org_id)
+        _check_identity(db, org_id, data.get("name"), data.get("code"), exclude_id=warehouse.id)
     if warehouse.is_default and (data.get("is_default") is False or data.get("is_active") is False):
         other_defaults = db.query(Warehouse.id).filter(
             Warehouse.organization_id == org_id,
@@ -366,8 +384,18 @@ def adjust_stock(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="variant_id is not a variant of that product"
             )
 
+    # Lock the stock row before reading it: two reductions at once must not both pass
+    # the checks below against the same starting figure.
+    stock_service.lock_stock_items(
+        db, org_id, warehouse.id, [{"product_id": payload.product_id, "variant_id": payload.variant_id}]
+    )
     current = stock_service.on_hand(db, warehouse.id, payload.product_id, payload.variant_id)
     held = stock_service.reserved(db, warehouse.id, payload.product_id, payload.variant_id)
+    if current + payload.quantity > MAX_STOCK_QUANTITY:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"That would take stock above the maximum of {MAX_STOCK_QUANTITY} units",
+        )
     if current + payload.quantity < 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

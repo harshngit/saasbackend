@@ -5,7 +5,8 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.deps import require_entitlement, require_permission, require_unlocked_org
 from app.models import Product, ProductVariant, StockMovement, User, Warehouse
-from app.services import tracking_service
+from app.schemas.warehouse import MAX_STOCK_QUANTITY
+from app.services import stock_service, tracking_service
 from app.schemas.inventory import (
     ExpiringBatch,
     InventoryDetailOut,
@@ -40,34 +41,49 @@ def _owned_product(db: Session, product_id: str, org_id: str) -> Product:
 
 def _apply_movement(
     db: Session, product: Product, variant_id: str | None, delta: int, movement_type: str, note: str | None, user: User
-) -> StockMovement:
-    """Apply a signed stock change to a product or variant, and log the movement."""
+) -> None:
+    """Apply a signed stock change to a product or variant (the legacy, warehouse-less
+    endpoints: POST /inventory/adjustments and PATCH /inventory/{id}).
+
+    Goes through the same path as every other stock change -- stock_service, in the
+    firm's DEFAULT warehouse -- so the warehouse row, the catalog counters and the
+    ledger move together and the ledger row always carries its warehouse. (These
+    endpoints used to edit the catalog counter directly and write a ledger row with no
+    warehouse, which let the ledger and the warehouses drift apart.) The stock row is
+    locked before it is read, so two reductions at once cannot both pass the check.
+    """
     if variant_id is not None:
         variant = db.get(ProductVariant, variant_id)
         if variant is None or variant.product_id != product.id:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="variant_id is not a variant of this product")
-        new_stock = (variant.inventory or 0) + delta
-        if new_stock < 0:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Insufficient stock for this variant")
-        variant.inventory = new_stock
-    else:
-        new_stock = (product.total_inventory or 0) + delta
-        if new_stock < 0:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Insufficient stock")
-        product.total_inventory = new_stock
-
-    movement = StockMovement(
-        organization_id=product.organization_id,
-        product_id=product.id,
-        variant_id=variant_id,
-        movement_type=movement_type,
-        quantity=delta,
-        balance_after=new_stock,
-        note=note,
-        created_by=user.id,
-    )
-    db.add(movement)
-    return movement
+    org_id = product.organization_id
+    warehouse = stock_service.default_warehouse(db, org_id)
+    stock_service.lock_stock_items(db, org_id, warehouse.id, [(product.id, variant_id)])
+    current = stock_service.on_hand(db, warehouse.id, product.id, variant_id)
+    if current + delta < 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Insufficient stock for this variant" if variant_id is not None else "Insufficient stock",
+        )
+    if current + delta > MAX_STOCK_QUANTITY:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"That would take stock above the maximum of {MAX_STOCK_QUANTITY} units",
+        )
+    held = stock_service.reserved(db, warehouse.id, product.id, variant_id)
+    if delta < 0 and current + delta < held:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{held} unit(s) are reserved for open orders — cannot reduce below that",
+        )
+    try:
+        stock_service.adjust_on_hand(
+            db, org_id, warehouse.id, product.id, variant_id, delta, movement_type,
+            note=note, created_by=user.id,
+        )
+    except tracking_service.TrackingError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 from datetime import datetime, timedelta, timezone
@@ -272,12 +288,18 @@ def set_stock(
     """Set a product/variant's stock to an exact number (records the delta as an adjustment)."""
     org_id = _org_id(user)
     product = _owned_product(db, product_id, org_id)
+    # Lock first, then read the total: two "set to N" requests at once must not both
+    # compute their difference from the same starting figure.
+    warehouse = stock_service.default_warehouse(db, org_id)
+    stock_service.lock_stock_items(db, org_id, warehouse.id, [(product.id, payload.variant_id)])
     if payload.variant_id is not None:
         variant = db.get(ProductVariant, payload.variant_id)
         if variant is None or variant.product_id != product.id:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="variant_id is not a variant of this product")
+        db.refresh(variant)
         current = variant.inventory or 0
     else:
+        db.refresh(product)
         current = product.total_inventory or 0
     delta = payload.quantity - current
     if delta != 0:

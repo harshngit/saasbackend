@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core import workflow
+from app.core.locking import lock_owned
 from app.core.database import get_db
 from app.core.deps import require_entitlement, require_permission, require_unlocked_org
 from app.models import Customer, Invoice, SalesOrder, SalesReturn, User
@@ -396,6 +397,9 @@ def approve_sales_return(
     """
     org_id = _org_id(user)
     sales_return = _owned(db, id, org_id)
+    # Row-lock and re-read before the status check: two approvals at once must not both
+    # restock the goods and credit the customer.
+    sales_return = lock_owned(db, SalesReturn, sales_return.id, org_id)
     try:
         return_service.approve(
             db, org_id, sales_return, payload.items, user.id,

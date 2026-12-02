@@ -1,7 +1,8 @@
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+from app.core.text_rules import clean_name
 
 from app.core.permissions import DATA_SCOPES, DEFAULT_DATA_SCOPE
 
@@ -67,6 +68,11 @@ class RoleCreate(BaseModel):
     data_scope: DataScope = Field(default="all", description=_SCOPE_HELP)
     permissions: PermissionMatrix = Field(default_factory=dict)
 
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v: str) -> str:
+        return clean_name(v, "Role name")
+
 
 class RoleUpdate(BaseModel):
     """Partial update — only the fields you send change. `permissions` is a full
@@ -77,6 +83,13 @@ class RoleUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=500)
     data_scope: DataScope | None = Field(default=None, description=_SCOPE_HELP)
     permissions: PermissionMatrix | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v: str | None) -> str | None:
+        if v is None:
+            raise ValueError("Role name cannot be blank")
+        return clean_name(v, "Role name")
 
 
 class RoleBriefOut(BaseModel):

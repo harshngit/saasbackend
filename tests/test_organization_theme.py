@@ -103,7 +103,7 @@ def _make_super_admin() -> dict:
 
 
 def _png_bytes() -> bytes:
-    return b"fake-png-bytes"
+    return b"\x89PNG\r\n\x1a\n" + b"fake-png-bytes"  # real PNG signature
 
 
 # ------------------------------- 1. Defaults & Canonical Response Shape -----------------------
@@ -348,7 +348,7 @@ def test_background_upload_png_jpeg_webp():
     # JPEG
     r_jpg = client.post(
         "/organization/theme/background",
-        files={"file": ("bg.jpg", io.BytesIO(b"fake-jpeg-bytes"), "image/jpeg")},
+        files={"file": ("bg.jpg", io.BytesIO(b"\xff\xd8\xff" + b"fake-jpeg-bytes"), "image/jpeg")},
         headers=headers,
     )
     assert r_jpg.status_code == 200
@@ -357,7 +357,7 @@ def test_background_upload_png_jpeg_webp():
     # WebP
     r_webp = client.post(
         "/organization/theme/background",
-        files={"file": ("bg.webp", io.BytesIO(b"fake-webp-bytes"), "image/webp")},
+        files={"file": ("bg.webp", io.BytesIO(b"RIFF\x00\x00\x00\x00WEBP" + b"fake-webp-bytes"), "image/webp")},
         headers=headers,
     )
     assert r_webp.status_code == 200
@@ -407,7 +407,7 @@ def test_background_replacement_deletes_old_stored_file():
     # Upload 2 (Replacement)
     r2 = client.post(
         "/organization/theme/background",
-        files={"file": ("bg2.png", io.BytesIO(b"new-png-bytes"), "image/png")},
+        files={"file": ("bg2.png", io.BytesIO(b"\x89PNG\r\n\x1a\n" + b"new-png-bytes"), "image/png")},
         headers=headers,
     )
     url2 = r2.json()["background"]["url"]

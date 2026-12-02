@@ -72,6 +72,40 @@ def _check_type(
         )
 
 
+# Declared type -> the file signature its bytes must start with. A file whose declared
+# type is one of these but whose content is something else (a text file renamed to .jpg)
+# is refused. Other declared types are left as they were.
+_SIGNATURES: dict[str, tuple[str, ...]] = {
+    "image/jpeg": ("jpeg",), "image/jpg": ("jpeg",), "image/pjpeg": ("jpeg",),
+    "image/png": ("png",),
+    "image/webp": ("webp",),
+    "image/gif": ("gif",),
+}
+
+
+def _sniff(content: bytes) -> str | None:
+    if content.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return "webp"
+    if content.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    return None
+
+
+def check_content_matches_type(content_type: str, content: bytes) -> None:
+    """400 when the bytes are not what the declared type says (JPEG, PNG, WebP, GIF) -- never trust the extension or the client's content type alone."""
+    expected = _SIGNATURES.get((content_type or "").split(";")[0].strip().lower())
+    if expected and _sniff(content) not in expected:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="File content does not match its type (expected a valid "
+                   f"{expected[0].upper()} file)",
+        )
+
+
 def public_url(request: Request | None, file_id: str) -> str:
     """Relative reference for a stored file: /files/{id}.
 
@@ -552,6 +586,9 @@ def save_upload(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail=f"File too large (max {max_bytes // (1024 * 1024)} MB)",
         )
+    # Even where any file type is allowed: a file that CLAIMS to be a JPEG / PNG / WebP /
+    # GIF image must be one (a text file renamed .jpg is refused).
+    check_content_matches_type(content_type, content)
 
     stored = _persist(db, org_id, file.filename or "upload", content, content_type, uploaded_by_user_id)
     return public_url(request, stored.id), stored.size

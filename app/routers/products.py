@@ -22,7 +22,8 @@ from app.models import (
     Supplier,
     User,
 )
-from app.services import numbering_service, lookup_service, catalog_hierarchy_service
+from app.core.text_rules import code_key, name_key
+from app.services import numbering_service, lookup_service, catalog_hierarchy_service, org_service
 from app.models.catalog_hierarchy import SupplierBrand
 from app.models.subcategory_variant import SubcategoryVariant
 from app.schemas.bulk import BulkDelete, BulkDeleteResult
@@ -312,6 +313,69 @@ def _check_sku_unique(db: Session, org_id: str, sku: str | None, exclude_id: str
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=DUPLICATE_SKU)
 
 
+DUPLICATE_VARIANT_NAME = "This product already has a variant with this name"
+
+
+def _check_catalog_identity(
+    db: Session,
+    org_id: str,
+    product: Product,
+    base_sku_touched: bool,
+    touched_variants: list[ProductVariant],
+) -> None:
+    """SKU and variant-name rules for the product as it will be saved.
+
+    - A SKU is unique across the firm's whole catalog -- base products AND variants --
+      compared trimmed and case-insensitively: a variant may not reuse its own product's
+      SKU, a sibling variant's, or any other product's or variant's (409 DUPLICATE_SKU).
+    - Variant names are unique within their product, ignoring case and repeated spaces
+      (409).
+
+    Only what this request sets is judged (the base SKU when sent, the variants it
+    creates or edits), so an unrelated edit is never refused over look-alikes that
+    already existed. The caller holds the firm's row lock (org_service.lock_org), so two
+    requests cannot both claim one SKU.
+    """
+    variants = list(product.variations or [])
+    touched_ids = {id(v) for v in touched_variants}
+
+    # Within this product: base vs variants, variant vs variant.
+    entries = [("base", None, product.sku, base_sku_touched)] + [
+        ("variant", v, v.sku, id(v) in touched_ids) for v in variants
+    ]
+    seen: dict[str, bool] = {}
+    for _kind, _obj, sku, touched in entries:
+        key = code_key(sku)
+        if not key:
+            continue
+        if key in seen and (touched or seen[key]):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=DUPLICATE_SKU)
+        seen[key] = seen.get(key, False) or touched
+    names: dict[str, bool] = {}
+    for v in variants:
+        key, touched = name_key(v.name), id(v) in touched_ids
+        if key in names and (touched or names[key]):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=DUPLICATE_VARIANT_NAME)
+        names[key] = names.get(key, False) or touched
+
+    # Against the rest of the firm's catalog.
+    wanted = {code_key(sku) for _k, _o, sku, touched in entries if touched and code_key(sku)}
+    if not wanted:
+        return
+    from sqlalchemy import func as _f
+    other_products = db.query(Product.id).filter(
+        Product.organization_id == org_id, _f.lower(_f.trim(Product.sku)).in_(wanted)
+    )
+    other_variants = db.query(ProductVariant.id).join(Product, Product.id == ProductVariant.product_id).filter(
+        Product.organization_id == org_id, _f.lower(_f.trim(ProductVariant.sku)).in_(wanted)
+    )
+    if product.id is not None:
+        other_products = other_products.filter(Product.id != product.id)
+        other_variants = other_variants.filter(ProductVariant.product_id != product.id)
+    if other_products.first() is not None or other_variants.first() is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=DUPLICATE_SKU)
+
+
 @router.post("", response_model=ProductOut, status_code=status.HTTP_201_CREATED)
 def create_product(
     payload: ProductCreate,
@@ -350,6 +414,11 @@ def create_product(
     selling_p = pricing_data.get("selling_price", 0.0)
     purchase_p = pricing_data.get("purchase_price", 0.0)
     data["price"] = selling_p
+    # Stock is never set from the product payload: `total_inventory` is a derived
+    # counter (the sum of the warehouses), so a value sent here is ignored. Opening stock
+    # goes through `opening_stock` (and a new variant's `inventory`), which post a real
+    # "opening" movement below.
+    data["total_inventory"] = 0
     product = Product(organization_id=org_id, **data)
     product.variations = _build_variants(db, org_id, payload.variations)
     # Left unset, the toggle just follows whether variants were actually sent.
@@ -368,9 +437,12 @@ def create_product(
         currency=pricing_data.get("currency"),
     )
     _mirror_tax_inclusive(product)
+    org_service.lock_org(db, org_id)
+    _check_catalog_identity(db, org_id, product, True, list(product.variations))
     db.add(product)
     db.flush()
     _post_opening_stock(db, org_id, product, user.id)
+    _post_variant_opening_stock(db, org_id, product, product.variations, user.id)
     db.commit()
     db.refresh(product)
     return product
@@ -397,6 +469,33 @@ def _post_opening_stock(db: Session, org_id: str, product: Product, user_id: str
         db, org_id, warehouse.id, product.id, None, float(qty), "opening",
         note="Opening stock", created_by=user_id,
     )
+
+
+def _post_variant_opening_stock(
+    db: Session, org_id: str, product: Product, variants: list[ProductVariant], user_id: str | None
+) -> None:
+    """A NEW variant's `inventory` is its opening stock: posted to the default warehouse
+    as an "opening" movement (warehouse row, catalog counter and ledger together), never
+    written straight into the counter. Skipped (stock 0) when inventory tracking is off
+    or the product is serial-tracked (each unit needs its serial) -- use a stock
+    adjustment then."""
+    from app.services import stock_service, tracking_service
+
+    opening = [(v, int(v.inventory or 0)) for v in variants]
+    for variant, _qty in opening:
+        variant.inventory = 0
+    db.flush()
+    if not product.inventory_tracking or tracking_service.tracks_serials(product):
+        return
+    warehouse = None
+    for variant, qty in opening:
+        if qty <= 0:
+            continue
+        warehouse = warehouse or stock_service.default_warehouse(db, org_id)
+        stock_service.adjust_on_hand(
+            db, org_id, warehouse.id, product.id, variant.id, float(qty), "opening",
+            note="Opening stock", created_by=user_id,
+        )
 
 
 @router.post("/bulk-delete", response_model=BulkDeleteResult)
@@ -728,7 +827,10 @@ def update_product(
             newly_assigned_brand=effective_brand_id != product.brand_id,
         )
 
+    original_sku = product.sku
     variations = data.pop("variations", None)
+    created_variants: list[ProductVariant] = []
+    touched_variants: list[ProductVariant] = []
     pricing_data = data.pop("pricing", None)
     data.pop("product_id", None)
     if data.get("has_variants") is None:
@@ -794,13 +896,18 @@ def update_product(
                 # stock (checked unchanged above) is never written from here.
                 columns = _variant_columns(v)
                 columns.pop("inventory", None)
+                old_sku, old_name = code_key(variant.sku), name_key(variant.name)
                 for key, val in columns.items():
                     setattr(variant, key, val)
                 new_variants_list.append(variant)
+                if code_key(variant.sku) != old_sku or name_key(variant.name) != old_name:
+                    touched_variants.append(variant)  # re-sent unchanged: not judged again
             else:
                 # Create new variant (new UUID, next VAR code) and attach to the product
                 variant = _new_variant(db, org_id, _variant_columns(v), product_id=product.id)
                 new_variants_list.append(variant)
+                created_variants.append(variant)
+                touched_variants.append(variant)
 
         # Whatever the payload did not mention stays exactly as it was: the variants
         # it named are in new_variants_list (updated in place, same ids), and these are
@@ -810,6 +917,13 @@ def update_product(
 
         if "has_variants" not in data:
             product.has_variants = bool(product.variations)
+    if "sku" in data or variations is not None:
+        org_service.lock_org(db, org_id)
+        base_changed = "sku" in data and code_key(data["sku"]) != code_key(original_sku)
+        _check_catalog_identity(db, org_id, product, base_changed, touched_variants)
+    if created_variants:
+        db.flush()
+        _post_variant_opening_stock(db, org_id, product, created_variants, user.id)
 
     db.commit()
     db.refresh(product)

@@ -4,22 +4,28 @@ from typing import Annotated
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
+from app.core.text_rules import clean_code, clean_name
+
 from app.models.enums import ProductStatus
 
 # Largest value a PostgreSQL INTEGER column holds. Without this cap a bigger number passed
 # validation and the insert failed with a 500 (SQLite never checks the range).
 PG_INT_MAX = 2_147_483_647
+# Highest accepted price (per unit, in the firm's currency). Prices are floats in the
+# database, so the limit is about sanity, not storage: 1e18 is accepted by the column
+# but is no price, and silently loses precision in totals.
+MAX_PRICE = 1_000_000_000
 
 
 class VariantPricingIn(BaseModel):
     """A variant's own pricing — same fields as the product's `pricing` object.
     `selling_price` is the variant's `price`; anything left out stays unset."""
 
-    purchase_price: float | None = Field(default=None, ge=0)
-    selling_price: float | None = Field(default=None, ge=0)
-    mrp: float | None = Field(default=None, ge=0)
-    wholesale_price: float | None = Field(default=None, ge=0)
-    dealer_price: float | None = Field(default=None, ge=0)
+    purchase_price: float | None = Field(default=None, ge=0, le=MAX_PRICE)
+    selling_price: float | None = Field(default=None, ge=0, le=MAX_PRICE)
+    mrp: float | None = Field(default=None, ge=0, le=MAX_PRICE)
+    wholesale_price: float | None = Field(default=None, ge=0, le=MAX_PRICE)
+    dealer_price: float | None = Field(default=None, ge=0, le=MAX_PRICE)
     discount_percent: float | None = Field(default=None, ge=0, le=100)
     tax_inclusive: bool | None = None
     currency: str | None = Field(default=None, max_length=10)
@@ -50,10 +56,20 @@ class VariantIn(BaseModel):
     height: float | None = None
     weight: float | None = None
     # Legacy selling price, kept for existing clients; same value as pricing.selling_price.
-    price: float = Field(default=0, ge=0)
+    price: float = Field(default=0, ge=0, le=MAX_PRICE)
     pricing: VariantPricingIn | None = None
     inventory: int = Field(default=0, ge=0, le=PG_INT_MAX)
     image_url: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v: str) -> str:
+        return clean_name(v, "Variant name")
+
+    @field_validator("sku", "barcode")
+    @classmethod
+    def _blank_code_to_none(cls, v: str | None) -> str | None:
+        return clean_code(v)
 
     @model_validator(mode="after")
     def _price_matches_selling_price(self) -> "VariantIn":
@@ -143,12 +159,12 @@ class ProductFileField(str, Enum):
 
 
 class ProductPricingIn(BaseModel):
-    purchase_price: float = 0.0
-    selling_price: float = 0.0
-    mrp: float | None = None
-    wholesale_price: float | None = None
-    dealer_price: float | None = None
-    discount_percent: float | None = None
+    purchase_price: float = Field(default=0.0, ge=0, le=MAX_PRICE)
+    selling_price: float = Field(default=0.0, ge=0, le=MAX_PRICE)
+    mrp: float | None = Field(default=None, ge=0, le=MAX_PRICE)
+    wholesale_price: float | None = Field(default=None, ge=0, le=MAX_PRICE)
+    dealer_price: float | None = Field(default=None, ge=0, le=MAX_PRICE)
+    discount_percent: float | None = Field(default=None, ge=0, le=100)
     tax_inclusive: bool = False
     currency: str | None = Field(default=None, max_length=10)
 
@@ -167,12 +183,12 @@ class ProductPricingOut(BaseModel):
 
 
 class ProductPricingUpdate(BaseModel):
-    purchase_price: float | None = None
-    selling_price: float | None = None
-    mrp: float | None = None
-    wholesale_price: float | None = None
-    dealer_price: float | None = None
-    discount_percent: float | None = None
+    purchase_price: float | None = Field(default=None, ge=0, le=MAX_PRICE)
+    selling_price: float | None = Field(default=None, ge=0, le=MAX_PRICE)
+    mrp: float | None = Field(default=None, ge=0, le=MAX_PRICE)
+    wholesale_price: float | None = Field(default=None, ge=0, le=MAX_PRICE)
+    dealer_price: float | None = Field(default=None, ge=0, le=MAX_PRICE)
+    discount_percent: float | None = Field(default=None, ge=0, le=100)
     tax_inclusive: bool | None = None
     currency: str | None = Field(default=None, max_length=10)
 
@@ -445,8 +461,20 @@ class ProductCreate(ProductProfileIn):
     brand: str | None = Field(default=None, max_length=150)
     sku: str | None = Field(default=None, max_length=100)
     category_id: str | None = None
-    total_inventory: int = Field(default=0, ge=0, le=PG_INT_MAX)
+    total_inventory: int = Field(
+        default=0, ge=0, le=PG_INT_MAX,
+        description="Ignored: stock is never set from the product. Use opening_stock.")
     variations: list[VariantIn] = Field(default_factory=list)
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v: str) -> str:
+        return clean_name(v, "Product name")
+
+    @field_validator("sku", "barcode")
+    @classmethod
+    def _blank_code_to_none(cls, v: str | None) -> str | None:
+        return clean_code(v)
 
     @field_validator("category_id", mode="before")
     @classmethod
@@ -480,6 +508,18 @@ class ProductUpdate(ProductProfileIn):
     total_inventory: int | None = Field(default=None, ge=0, le=PG_INT_MAX)
     is_active: bool | None = None
     variations: list[VariantIn] | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v: str | None) -> str | None:
+        if v is None:
+            raise ValueError("Product name cannot be blank")
+        return clean_name(v, "Product name")
+
+    @field_validator("sku", "barcode")
+    @classmethod
+    def _blank_code_to_none(cls, v: str | None) -> str | None:
+        return clean_code(v)
 
     @field_validator("category_id", mode="before")
     @classmethod

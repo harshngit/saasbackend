@@ -114,7 +114,7 @@ def _setup_entities(auth: dict) -> tuple[str, str, str]:
 
 def _upload_dummy_file(auth: dict, filename: str = "receipt.png") -> str:
     """Upload dummy image file and return its URL."""
-    file_bytes = io.BytesIO(b"fake image byte content for test")
+    file_bytes = io.BytesIO(b"\x89PNG\r\n\x1a\n" + b"fake image byte content for test")  # a real PNG signature
     res = client.post(
         "/files/upload",
         files={"file": (filename, file_bytes, "image/png")},
