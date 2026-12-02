@@ -1,9 +1,10 @@
 import logging
 import re
+import secrets
 
 import jwt
 from urllib.parse import quote
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy import func, text
 from sqlalchemy.exc import OperationalError
@@ -175,14 +176,53 @@ def _bound_login_transaction(db: Session) -> None:
         )
 
 
+# bcrypt hash of a random throwaway password: an unknown email is checked against it so
+# it costs the same bcrypt work as a wrong password and answers in the same time.
+_DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(16))
+
+
+def _login_throttled() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=_THROTTLED,
+        headers={"Retry-After": str(rate_limit_service.LOGIN_RETRY_AFTER_SECONDS)},
+    )
+
+
 @router.post("/login", response_model=AuthResponse)
-def login(payload: LoginRequest, db: Session = Depends(get_db)) -> AuthResponse:
+def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)) -> AuthResponse:
+    """Email + password sign-in.
+
+    Throttled on failed attempts (rate_limit_service.LOGIN_FAILURES_*), counted per
+    client IP + normalized email and per client IP, checked BEFORE the account is
+    looked up -- an unknown email and a wrong password count, answer and throttle
+    identically. While throttled even the right password gets 429 (otherwise the
+    throttle would still confirm a guessed password); a successful login clears that
+    IP + email's failures."""
+    email = str(payload.email).strip().lower()
+    ip = rate_limit_service.client_ip(request)
+    pair = f"{ip}|{email}"
     try:
         _bound_login_transaction(db)
-        user = _user_by_login_email(db, str(payload.email))
-        if user is None or not verify_password(payload.password, user.password_hash):
+        # Serializes attempts on the same IP + email, so a burst cannot all slip past
+        # the count together. Released at the commit below.
+        rate_limit_service.hold(db, ("login_failure_ip_email", pair))
+        if rate_limit_service.exceeded(db, "login_failure_ip_email", pair,
+                                       rate_limit_service.LOGIN_FAILURES_IP_EMAIL) or \
+                rate_limit_service.exceeded(db, "login_failure_ip", ip, rate_limit_service.LOGIN_FAILURES_IP):
+            db.commit()
+            raise _login_throttled()
+
+        user = _user_by_login_email(db, email)
+        password_ok = verify_password(payload.password, user.password_hash if user else _DUMMY_PASSWORD_HASH)
+        if user is None or not password_ok:
+            rate_limit_service.record(db, "login_failure_ip_email", pair)
+            rate_limit_service.record(db, "login_failure_ip", ip)
+            db.commit()
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
+        rate_limit_service.clear(db, "login_failure_ip_email", pair)
         if not user.is_active:
+            db.commit()
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
 
         # Lazily lock the org if its trial has expired, so the response reflects reality.
@@ -558,15 +598,33 @@ def remove_my_photo(user: User = Depends(get_current_user), db: Session = Depend
     return user
 
 
+def _send_reset_email(to: str, name: str, reset_link: str) -> None:
+    """Runs after the response has gone out (a FastAPI background task), so how long the
+    mail provider takes -- seconds, a timeout, an outage -- never shows in the answer."""
+    email_service.logger.info(
+        "reset: sending via %s to %s", email_service.delivery_mode(), email_service.mask_email(to)
+    )
+    try:
+        send_password_reset(to=to, name=name, reset_link=reset_link)
+    except Exception as exc:  # noqa: BLE001 -- a mail outage must look exactly like any other request
+        # email_service already logged the masked "email: FAILED ..." line with the reason.
+        logger.error("Password reset email could not be sent: %s", type(exc).__name__)
+
+
 @router.post("/forgot-password", response_model=ForgotPasswordResponse)
 def forgot_password(
-    payload: ForgotPasswordRequest, request: Request, db: Session = Depends(get_db)
+    payload: ForgotPasswordRequest, request: Request, background: BackgroundTasks, db: Session = Depends(get_db)
 ) -> ForgotPasswordResponse:
     """Start a password reset. Always responds the same way to avoid leaking which
     emails exist. If the email matches an active user, a reset link is emailed.
 
     Rate limited per email address and per client IP before any account lookup, so a
-    429 says nothing about whether the address is registered."""
+    429 says nothing about whether the address is registered.
+
+    Timing: a registered and an unregistered address do the same work before the
+    answer -- one token write (password_service.create_reset_token, or its no-op twin
+    simulate_reset_token for nobody) -- and the email itself is sent after the
+    response, so the slow mail-provider call cannot tell the two apart."""
     generic = "If that email is registered, a reset link has been sent."
     email = str(payload.email).strip().lower()
     ip = rate_limit_service.client_ip(request)
@@ -586,19 +644,17 @@ def forgot_password(
     user = matches[0] if len(matches) == 1 else None
 
     if user is None or not user.is_active:
+        password_service.simulate_reset_token(db)
         email_service.logger.info("reset: no active user for %s", email_service.mask_email(email))
         return ForgotPasswordResponse(detail=generic)
 
+    # Read before the token commit expires them (a reload would be one extra round trip
+    # only this path makes), and plain values are what the background task needs anyway:
+    # the request's session is closed by the time it runs.
+    to, name = user.email, user.name
     raw_token = password_service.create_reset_token(db, user)
     reset_link = password_service.build_reset_link(raw_token)
-    email_service.logger.info(
-        "reset: sending via %s to %s", email_service.delivery_mode(), email_service.mask_email(user.email)
-    )
-    try:
-        send_password_reset(to=user.email, name=user.name, reset_link=reset_link)
-    except Exception as exc:  # noqa: BLE001 -- a mail outage must look exactly like any other request
-        # email_service already logged the masked "email: FAILED ..." line with the reason.
-        logger.error("Password reset email could not be sent: %s", type(exc).__name__)
+    background.add_task(_send_reset_email, to, name, reset_link)
 
     return ForgotPasswordResponse(
         detail=generic,
