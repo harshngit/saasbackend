@@ -37,11 +37,25 @@ const ENV_KEYS = [
   "PUSH_NOTIFICATIONS_ENABLED",
   "FIREBASE_PROJECT_ID",
   "FIREBASE_SERVICE_ACCOUNT_JSON",
-  // Phone OTP login (MSG91 SendOTP) + real client IP for rate limiting
+
+  // Phone OTP login (MSG91 SendOTP)
   "MSG91_AUTH_KEY",
   "MSG91_OTP_TEMPLATE_ID",
   "MSG91_OTP_EXPIRY_MINUTES",
+
+  // Customer WhatsApp: order bill + payment receipt PDFs
+  "WHATSAPP_ENABLED",
+  "MSG91_WHATSAPP_NUMBER",
+  "MSG91_WA_LANGUAGE",
+  "MSG91_WA_NAMESPACE",
+  "MSG91_WA_BILL_TEMPLATE",
+  "MSG91_WA_BILL_BODY_VARS",
+  "MSG91_WA_RECEIPT_TEMPLATE",
+  "MSG91_WA_RECEIPT_BODY_VARS",
+
+  // Real client IP for rate limiting
   "CLIENT_IP_HEADER",
+
   // Email delivery: smtp (default) or an HTTPS provider (resend / brevo)
   "EMAIL_PROVIDER",
   "EMAIL_API_KEY",
