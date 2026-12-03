@@ -262,7 +262,7 @@ class OtpSendResponse(BaseModel):
 
 class OtpVerifyRequest(BaseModel):
     """POST /auth/phone/verify-otp. `code` must be exactly six digits; anything else is
-    answered 400 "Invalid or expired OTP" without contacting Twilio."""
+    answered 400 "Invalid or expired OTP" without contacting MSG91."""
 
     phone: str = Field(min_length=1, max_length=20)
     code: str = Field(max_length=32)
