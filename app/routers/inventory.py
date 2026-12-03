@@ -215,19 +215,28 @@ def stock_board(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
     user: User = Depends(_view),
-    search: str | None = Query(default=None, description="matches name / sku / brand"),
+    search: str | None = Query(default=None, description="matches name / sku / product code / barcode / brand"),
     category_id: str | None = Query(default=None),
     is_active: bool | None = Query(default=None),
     sort_by: str | None = Query(default=None, description="Field to sort by"),
     sort_order: str | None = Query(default=None, description="Sort order: asc or desc"),
     db: Session = Depends(get_db),
 ) -> PaginatedResponse[InventoryItemOut]:
-    """Stock board: every product with its current available stock (and per-variant)."""
+    """Stock board: every inventory-tracked product with its current available stock (and
+    per-variant). A product with Track Inventory OFF is not a stock item and is left out
+    (its movement history is kept; GET /inventory/{product_id} still shows it)."""
     org_id = _org_id(user)
-    query = db.query(Product).filter(Product.organization_id == org_id)
-    if search:
-        like = f"%{search.strip()}%"
-        query = query.filter(or_(Product.name.ilike(like), Product.sku.ilike(like), Product.brand.ilike(like)))
+    query = db.query(Product).filter(Product.organization_id == org_id, Product.inventory_tracking.is_(True))
+    term = (search or "").strip()
+    if term:
+        like = f"%{term}%"
+        query = query.filter(or_(
+            Product.name.ilike(like),
+            Product.sku.ilike(like),
+            Product.product_id.ilike(like),  # the product code shown as e.g. PRD-0060
+            Product.barcode.ilike(like),
+            Product.brand.ilike(like),
+        ))
     if category_id is not None:
         query = query.filter(Product.category_id == category_id)
     if is_active is not None:

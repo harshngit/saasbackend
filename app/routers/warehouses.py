@@ -227,15 +227,20 @@ def stock_positions(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Warehouse not found")
     db.commit()
 
-    products_query = db.query(Product).filter(Product.organization_id == org_id)
+    # Track Inventory OFF products are not stock items, so they are not listed here.
+    products_query = db.query(Product).filter(Product.organization_id == org_id,
+                                              Product.inventory_tracking.is_(True))
     if product_id:
         products_query = products_query.filter(Product.id == product_id)
-    if search:
-        s = f"%{search.strip()}%"
+    term = (search or "").strip()
+    if term:
+        s = f"%{term}%"
         products_query = products_query.filter(
             or_(
                 Product.name.ilike(s),
                 Product.sku.ilike(s),
+                Product.product_id.ilike(s),
+                Product.barcode.ilike(s),
                 Product.brand.ilike(s),
             )
         )
