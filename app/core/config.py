@@ -214,13 +214,14 @@ class Settings(BaseSettings):
     # --- Fernet Field-Level Encryption (Organization Payment Gateways) ---
     field_encryption_key: str = ""
 
-    # --- Staff mobile OTP login (Twilio Verify) ---
-    # All empty by default: OTP login refuses to run (503) until every one is set --
-    # same reasoning as the Razorpay secrets above. Rate limits are the agreed fixed
-    # rules in app.services.rate_limit_service.
-    twilio_account_sid: str = ""
-    twilio_auth_token: str = ""
-    twilio_verify_service_sid: str = ""
+    # --- Staff mobile OTP login (MSG91 SendOTP) ---
+    # Empty by default: OTP login refuses to run (503) until both the AuthKey and the template
+    # id are set -- same reasoning as the Razorpay secrets above. Rate limits are the agreed
+    # fixed rules in app.services.rate_limit_service.
+    msg91_auth_key: str = ""
+    msg91_otp_template_id: str = ""  # MSG91 template id (OTP -> Templates), NOT the 19-digit DLT id
+    msg91_otp_expiry_minutes: int = 10  # must match DLT text "valid for 10 minutes"
+
     # Request header carrying the real client IP when the app sits behind a proxy that
     # sets it (Cloudflare: CF-Connecting-IP). Empty = use the socket peer address. Only
     # set it when clients cannot reach the app without passing through that proxy.
@@ -258,13 +259,9 @@ class Settings(BaseSettings):
         )
 
     @property
-    def twilio_configured(self) -> bool:
-        """OTP login only ever runs once every Twilio Verify setting is present."""
-        return bool(
-            self.twilio_account_sid.strip()
-            and self.twilio_auth_token.strip()
-            and self.twilio_verify_service_sid.strip()
-        )
+    def msg91_configured(self) -> bool:
+        """OTP login only ever runs once both the MSG91 AuthKey and the OTP template id are set."""
+        return bool(self.msg91_auth_key.strip() and self.msg91_otp_template_id.strip())
 
     @property
     def razorpay_configured(self) -> bool:

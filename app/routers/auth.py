@@ -682,7 +682,7 @@ def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db))
 
 
 # ------------------------------ Staff mobile OTP login ------------------------------
-# Twilio Verify sends and checks the code; this backend decides who may receive one.
+# MSG91 SendOTP sends and checks the code; this backend decides who may receive one.
 # Only an active staff account whose number is unambiguous ever does -- admins and
 # super admins keep email/password and Google sign-in. Rate limits are counted before
 # any account lookup, so neither they nor the responses reveal which numbers exist.
@@ -751,7 +751,7 @@ def verify_phone_otp(payload: OtpVerifyRequest, request: Request, db: Session = 
     A wrong, expired or used code is 400 (never 401, which the app reads as an expired
     session). Five failed attempts per number per 15 minutes; the sixth is 429. The
     account is re-resolved from the number on every call -- nothing the client sends
-    names a user, firm or role -- and checked again after Twilio approves the code.
+    names a user, firm or role -- and checked again after MSG91 approves the code.
     """
     e164 = _otp_phone(payload.phone)
     _otp_configured()

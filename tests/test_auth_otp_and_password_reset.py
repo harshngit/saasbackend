@@ -1,7 +1,7 @@
-"""Staff mobile OTP login (Twilio Verify), the emailed password-reset link, and changing
+"""Staff mobile OTP login (MSG91 SendOTP), the emailed password-reset link, and changing
 the login email (PATCH /users/{id}) then signing in with it.
 
-Twilio is mocked at its HTTP boundary (`otp_service.http_requests.post`) and email at
+MSG91 is mocked at its HTTP boundary (`otp_service.http_requests.request`) and email at
 `send_password_reset`; any call escaping those mocks fails the test, so no SMS or email
 is ever sent. Rate-limit events are cleared before each test (every TestClient request
 comes from one address), and windows are exercised by ageing stored events.
@@ -48,11 +48,12 @@ client = TestClient(app)
 IS_POSTGRES = engine.dialect.name == "postgresql"
 
 PASSWORD = "Password@123"
-TWILIO = {
-    "twilio_account_sid": "ACtest0000000000000000000000000000",
-    "twilio_auth_token": "secret-auth-token-value",
-    "twilio_verify_service_sid": "VAtest000000000000000000000000000",
+MSG91 = {
+    "msg91_auth_key": "test-msg91-authkey-value",
+    "msg91_otp_template_id": "6b07d2b4ddb2b59a410ca2f0",
+    "msg91_otp_expiry_minutes": 10,
 }
+MSG91_URL = "https://control.msg91.com/api/v5/otp"
 SEND_OK = {"detail": "If this number is registered, an OTP has been sent.", "resend_after": 30}
 INVALID_OTP = {"detail": "Invalid or expired OTP"}
 
@@ -141,39 +142,43 @@ class _Resp:
         return self._body
 
 
-def _twilio(start=None, check=None):
-    """Patch Twilio's HTTP boundary. `start` / `check` are responses, exceptions or callables."""
-    start = start if start is not None else _Resp(201, {"status": "pending"})
+def _msg91(send=None, verify=None):
+    """Patch MSG91's HTTP boundary. `send` (POST) / `verify` (GET .../verify) are responses, exceptions or callables."""
+    send = send if send is not None else _Resp(200, {"type": "success", "request_id": "x"})
 
-    def fake_post(url, data=None, auth=None, timeout=None):  # noqa: ANN001, ANN202
-        result = start if url.endswith("/Verifications") else check
+    def fake_request(method, url, params=None, headers=None, timeout=None):  # noqa: ANN001, ANN202
+        result = verify if url.endswith("/verify") else send
         if isinstance(result, Exception):
             raise result
         if callable(result):
-            return result(data)
+            return result(params)
         return result
 
-    return patch("app.services.otp_service.http_requests.post", side_effect=fake_post)
+    return patch("app.services.otp_service.http_requests.request", side_effect=fake_request)
 
 
-def _approved(data):  # noqa: ANN001, ANN202
-    return _Resp(200, {"status": "approved", "valid": True, "to": data["To"]})
+def _approved(params):  # noqa: ANN001, ANN202
+    return _Resp(200, {"type": "success", "message": "OTP verified success"})
 
 
-WRONG_CODE = _Resp(200, {"status": "pending", "valid": False})
+def _msg91_error(message: str, status: int = 200) -> "_Resp":
+    return _Resp(status, {"type": "error", "message": message})
+
+
+WRONG_CODE = _Resp(200, {"type": "error", "message": "OTP not match"})
 
 
 @pytest.fixture(autouse=True)
 def _isolation():
-    """Fake Twilio credentials, no SMTP, no exposed tokens, empty rate-limit table -- and
-    any real Twilio or SMTP call that escapes the per-test mocks fails the test."""
+    """Fake MSG91 credentials, no SMTP, no exposed tokens, empty rate-limit table -- and
+    any real MSG91 or SMTP call that escapes the per-test mocks fails the test."""
     db = SessionLocal()
     db.query(AuthRateLimitEvent).delete()
     db.commit()
     db.close()
-    with patch.multiple(settings, **TWILIO, client_ip_header="", smtp_host="", email_provider="smtp",
+    with patch.multiple(settings, **MSG91, client_ip_header="", smtp_host="", email_provider="smtp",
                         expose_reset_token=False), \
-            patch("app.services.otp_service.http_requests.post", side_effect=AssertionError("unmocked Twilio call")), \
+            patch("app.services.otp_service.http_requests.request", side_effect=AssertionError("unmocked MSG91 call")), \
             patch("smtplib.SMTP", side_effect=AssertionError("unmocked SMTP connection")):
         yield
 
@@ -217,19 +222,24 @@ def test_staff_sends_and_verifies_otp_like_password_login():
     staff = _user(org, "staff", phone=phone)
     assert _row(staff.id).phone_verified is False and _row(staff.id).last_login is None
 
-    with _twilio(check=_approved) as post:
+    with _msg91(verify=_approved) as post:
         r = _send(f"+91 {phone[:5]}-{phone[5:]}")
         assert (r.status_code, r.json()) == (200, SEND_OK)
         sent = post.call_args
-        assert sent.args[0].endswith(f"/{TWILIO['twilio_verify_service_sid']}/Verifications")
-        assert sent.kwargs["data"] == {"To": f"+91{phone}", "Channel": "sms"}
-        assert sent.kwargs["auth"] == (TWILIO["twilio_account_sid"], TWILIO["twilio_auth_token"])
+        assert sent.args == ("POST", MSG91_URL)
+        assert sent.kwargs["params"] == {"template_id": MSG91["msg91_otp_template_id"], "mobile": f"91{phone}",
+                                         "otp_length": 6, "otp_expiry": 10}
+        assert sent.kwargs["headers"]["authkey"] == MSG91["msg91_auth_key"]
+        assert MSG91["msg91_auth_key"] not in sent.args[1] and MSG91["msg91_auth_key"] not in str(sent.kwargs["params"])
         assert sent.kwargs["timeout"]
 
         r = _verify(phone, "654321")
     assert r.status_code == 200, r.text
     body = r.json()
-    assert post.call_args.kwargs["data"] == {"To": f"+91{phone}", "Code": "654321"}
+    verify_call = post.call_args
+    assert verify_call.args == ("GET", f"{MSG91_URL}/verify")
+    assert verify_call.kwargs["params"] == {"otp": "654321", "mobile": f"91{phone}"}
+    assert verify_call.kwargs["headers"]["authkey"] == MSG91["msg91_auth_key"]
 
     # Same session as /auth/login: shape, claims, organization, refresh behaviour
     login = client.post("/auth/login", json={"email": staff.email, "password": PASSWORD}).json()
@@ -258,7 +268,7 @@ def test_staff_sends_and_verifies_otp_like_password_login():
 def test_admin_and_super_admin_never_use_otp():
     org = _org()
     for user in (_user(org, "admin", phone=_phone()), _user(None, "super_admin", phone=_phone())):
-        with _twilio(check=_approved) as post:
+        with _msg91(verify=_approved) as post:
             assert _send(user.phone).json() == SEND_OK
             assert (_verify(user.phone).status_code, _verify(user.phone).json()) == (400, INVALID_OTP)
         post.assert_not_called()
@@ -272,7 +282,7 @@ def test_unregistered_numbers_get_the_generic_answer_and_no_sms():
     before = db.query(User).count()
     db.close()
     phone = _phone()
-    with _twilio(check=_approved) as post:
+    with _msg91(verify=_approved) as post:
         r = _send(phone)
         assert (r.status_code, r.json()) == (200, SEND_OK)
         assert (_verify(phone).status_code, _verify(phone).json()) == (400, INVALID_OTP)
@@ -285,7 +295,7 @@ def test_unregistered_numbers_get_the_generic_answer_and_no_sms():
 def test_inactive_staff_cannot_use_otp():
     phone = _phone()
     _user(_org(), "staff", phone=phone, active=False)
-    with _twilio(check=_approved) as post:
+    with _msg91(verify=_approved) as post:
         assert _send(phone).json() == SEND_OK
         assert _verify(phone).status_code == 400
     post.assert_not_called()
@@ -296,7 +306,7 @@ def test_ambiguous_legacy_numbers_never_send_or_authenticate():
     # Written before staff_phone_e164 existed, in two spellings, in two firms
     _user(_org(), "staff", phone=phone, synced=False)
     _user(_org(), "staff", phone=f"+91 ({phone[:5]}) {phone[5:]}", synced=False)
-    with _twilio(check=_approved) as post:
+    with _msg91(verify=_approved) as post:
         assert _send(phone).json() == SEND_OK
         assert _verify(phone).status_code == 400
     post.assert_not_called()
@@ -304,7 +314,7 @@ def test_ambiguous_legacy_numbers_never_send_or_authenticate():
     # An unambiguous legacy row works, and gets its canonical number filled in
     lone = _phone()
     legacy = _user(_org(), "staff", phone=f"0{lone}", synced=False)
-    with _twilio(check=_approved) as post:
+    with _msg91(verify=_approved) as post:
         _send(lone)
         assert post.call_count == 1
         assert _verify(lone).status_code == 200
@@ -322,7 +332,7 @@ def test_shared_admin_number_does_not_block_staff(no_plan_limits):
         "login_security": {"password": PASSWORD},
     })
     assert r.status_code == 201, r.text
-    with _twilio(check=_approved) as post:
+    with _msg91(verify=_approved) as post:
         _send(phone)
         assert post.call_count == 1  # the staff account, not the admins
         body = _verify(phone).json()
@@ -379,7 +389,7 @@ def test_changing_the_staff_number_clears_phone_verified(no_plan_limits):
     admin = _user(org, "admin")
     phone = _phone()
     staff = _user(org, "staff", phone=phone)
-    with _twilio(check=_approved):
+    with _msg91(verify=_approved):
         _send(phone)
         assert _verify(phone).status_code == 200
     assert _row(staff.id).phone_verified is True
@@ -396,17 +406,16 @@ def test_wrong_expired_used_or_malformed_codes_answer_400_not_401():
     _user(_org(), "staff", phone=phone)
     cases = [
         WRONG_CODE,
-        _Resp(404, {"code": 20404}),  # expired / already used / never requested
-        _Resp(400, {"code": 60200}),  # invalid parameter
-        _Resp(429, {"code": 60202}),  # Twilio's own max check attempts
-        _Resp(200, {"status": "approved", "valid": True, "to": "+919999999999"}),  # another number
+        _msg91_error("OTP expired"),
+        _msg91_error("Mobile no. already verified"),  # already used
+        _msg91_error("Max limit reached for this otp verification"),  # MSG91's own max check attempts
     ]
     for response in cases:
-        with _twilio(check=response):
+        with _msg91(verify=response):
             r = _verify(phone)
         assert (r.status_code, r.json()) == (400, INVALID_OTP)
         _age_events(timedelta(minutes=16))  # keep under the failure limit
-    with _twilio(check=_approved) as post:
+    with _msg91(verify=_approved) as post:
         for code in ("12345", "1234567", "12ab56", " 123456", ""):
             assert (_verify(phone, code).status_code, _verify(phone, code).json()) == (400, INVALID_OTP)
         assert _send("12345").status_code == 422
@@ -414,15 +423,15 @@ def test_wrong_expired_used_or_malformed_codes_answer_400_not_401():
     post.assert_not_called()
 
 
-def test_twilio_unconfigured_fails_closed_and_other_logins_still_work():
+def test_msg91_unconfigured_fails_closed_and_other_logins_still_work():
     phone = _phone()
     staff = _user(_org(), "staff", phone=phone)
-    for blank in ("twilio_account_sid", "twilio_auth_token", "twilio_verify_service_sid"):
-        with patch.multiple(settings, **{blank: ""}), _twilio(check=_approved) as post:
+    for blank in ("msg91_auth_key", "msg91_otp_template_id"):
+        with patch.multiple(settings, **{blank: ""}), _msg91(verify=_approved) as post:
             for r in (_send(phone), _verify(phone)):
                 assert (r.status_code, r.json()) == (503, {"detail": "Phone login not configured"})
         post.assert_not_called()
-    with patch.multiple(settings, twilio_account_sid="", twilio_auth_token="", twilio_verify_service_sid=""):
+    with patch.multiple(settings, msg91_auth_key="", msg91_otp_template_id=""):
         assert client.post("/auth/login", json={"email": staff.email, "password": PASSWORD}).status_code == 200
 
 
@@ -430,26 +439,42 @@ def test_provider_errors_map_to_the_agreed_statuses():
     phone = _phone()
     _user(_org(), "staff", phone=phone)
     send_cases = [
-        (_Resp(429, {"code": 60203, "message": "Max send attempts reached for +91..."}), 429),
-        (_Resp(400, {"code": 60200, "message": "Invalid parameter"}), 400),
-        (_Resp(500, {"code": 20500}), 502),
-        (_Resp(503, None), 502),
-        (_Resp(201, {"status": "canceled"}), 502),
+        (_msg91_error("Max limit reached for this otp"), 429),
+        (_msg91_error("Invalid mobile number"), 400),
+        (_msg91_error("Authentication failure"), 502),
+        (_msg91_error("Unauthorized", status=401), 502),
+        (_Resp(401, None), 502),
+        (_Resp(500, None), 502),
+        (_Resp(200, {}), 502),
         (requests.Timeout("slow"), 502),
         (requests.ConnectionError("down"), 502),
     ]
     for failure, expected in send_cases:
         _age_events(timedelta(days=3))
-        with _twilio(start=failure):
+        with _msg91(send=failure):
             r = _send(phone)
         assert r.status_code == expected, failure
-        assert "+91" not in r.text and "Max send" not in r.text and "secret" not in r.text
-    verify_cases = [(_Resp(429, {"code": 60203}), 429), (_Resp(500, {}), 502),
-                    (requests.Timeout("slow"), 502), (_Resp(503, None), 502)]
-    for failure, expected in verify_cases:
-        with _twilio(check=failure):
+        for raw in ("+91", "Max limit", "Authentication", "Invalid mobile", MSG91["msg91_auth_key"]):
+            assert raw not in r.text
+    # Failed attempts (the user's), whatever MSG91 words them: 400, never a provider error
+    for message in ("OTP not match", "OTP expired", "Mobile no. already verified",
+                    "Max limit reached for this otp verification"):
+        with _msg91(verify=_msg91_error(message)):
             r = _verify(phone)
-        assert r.status_code == expected and "tokens" not in r.text
+        assert (r.status_code, r.json()) == (400, INVALID_OTP)
+        _age_events(timedelta(minutes=16))  # keep under the failure limit
+    db = SessionLocal()
+    try:
+        db.query(AuthRateLimitEvent).delete()
+        db.commit()
+    finally:
+        db.close()
+    verify_cases = [_msg91_error("Authentication failure"), _msg91_error("Unauthorized", status=401),
+                    _Resp(500, None), _Resp(200, {}), requests.Timeout("slow"), requests.ConnectionError("down")]
+    for failure in verify_cases:
+        with _msg91(verify=failure):
+            r = _verify(phone)
+        assert r.status_code == 502 and "tokens" not in r.text
     # Provider trouble is not the user's failed attempt
     db = SessionLocal()
     try:
@@ -462,7 +487,7 @@ def test_send_limits_resend_and_ip():
     phone = _phone()
     _user(_org(), "staff", phone=phone)
     unknown = _phone()
-    with _twilio() as post:
+    with _msg91() as post:
         for number in (phone, unknown):  # identical answers, registered or not
             assert (_send(number).status_code, _send(number).status_code) == (200, 429)
         assert _send(phone).json() == {"detail": "Too many attempts. Please try again later."}
@@ -487,7 +512,7 @@ def test_send_limits_resend_and_ip():
         assert _send(phone).status_code == 200
 
     # 30 per IP per hour, using the configured proxy header
-    with patch.multiple(settings, client_ip_header="CF-Connecting-IP"), _twilio():
+    with patch.multiple(settings, client_ip_header="CF-Connecting-IP"), _msg91():
         ip_a = {"CF-Connecting-IP": "203.0.113.9"}
         assert [_send(_phone(), headers=ip_a).status_code for _ in range(31)] == [200] * 30 + [429]
         assert _send(_phone(), headers={"CF-Connecting-IP": "198.51.100.7"}).status_code == 200
@@ -496,12 +521,12 @@ def test_send_limits_resend_and_ip():
 def test_sixth_failed_verification_is_429_and_successes_do_not_count():
     phone = _phone()
     _user(_org(), "staff", phone=phone)
-    with _twilio(check=_approved):
+    with _msg91(verify=_approved):
         for _ in range(4):
             assert _verify(phone).status_code == 200  # successes are not failures
-    with _twilio(check=WRONG_CODE):
+    with _msg91(verify=WRONG_CODE):
         assert [_verify(phone).status_code for _ in range(5)] == [400] * 5
-    with _twilio(check=_approved) as post:
+    with _msg91(verify=_approved) as post:
         assert _verify(phone).status_code == 429  # sixth, even with a right code
         post.assert_not_called()
         _age_events(timedelta(minutes=16))
@@ -547,7 +572,7 @@ def test_concurrent_sends_for_one_number_cannot_bypass_the_limit():
         barrier.wait()
         results.append(_send(phone).status_code)
 
-    with _twilio(), patch.object(rate_limit_service, "exceeded", slow_exceeded):
+    with _msg91(), patch.object(rate_limit_service, "exceeded", slow_exceeded):
         threads = [threading.Thread(target=worker) for _ in range(6)]
         for t in threads:
             t.start()
@@ -560,19 +585,23 @@ def test_otp_codes_secrets_tokens_and_numbers_are_not_logged(caplog):
     phone = _phone()
     _user(_org(), "staff", phone=phone)
     caplog.set_level(logging.DEBUG)
-    with _twilio(check=_approved):
+    raw = f"Raw MSG91 text for +91{phone} confidential"
+    with _msg91(verify=_approved):
         _send(phone)
         tokens = _verify(phone, "987123").json()["tokens"]
     _age_events(timedelta(minutes=1))
-    with _twilio(start=_Resp(429, {"code": 60203, "message": f"limit for +91{phone}"}), check=_Resp(500, {})):
+    with _msg91(send=_msg91_error("Max limit reached " + raw), verify=_msg91_error(raw)):
         _send(phone)
         _verify(phone, "987124")
-    with _twilio(start=requests.Timeout("x")):
+    with _msg91(verify=_msg91_error("OTP not match")):
+        _verify(phone, "987125")
+    with _msg91(send=requests.Timeout("x")):
         _age_events(timedelta(minutes=1))
         _send(phone)
     text = caplog.text
-    for secret in ("987123", "987124", phone, TWILIO["twilio_auth_token"], tokens["access_token"],
-                   tokens["refresh_token"]):
+    assert "MSG91" in text  # it did log, just nothing sensitive
+    for secret in ("987123", "987124", "987125", phone, MSG91["msg91_auth_key"], "Raw MSG91 text", "confidential",
+                   "not match", tokens["access_token"], tokens["refresh_token"]):
         assert secret not in text
 
 
