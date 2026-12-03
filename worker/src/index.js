@@ -37,10 +37,10 @@ const ENV_KEYS = [
   "PUSH_NOTIFICATIONS_ENABLED",
   "FIREBASE_PROJECT_ID",
   "FIREBASE_SERVICE_ACCOUNT_JSON",
-  // Phone OTP login (Twilio Verify) + real client IP for rate limiting
-  "TWILIO_ACCOUNT_SID",
-  "TWILIO_AUTH_TOKEN",
-  "TWILIO_VERIFY_SERVICE_SID",
+  // Phone OTP login (MSG91 SendOTP) + real client IP for rate limiting
+  "MSG91_AUTH_KEY",
+  "MSG91_OTP_TEMPLATE_ID",
+  "MSG91_OTP_EXPIRY_MINUTES",
   "CLIENT_IP_HEADER",
   // Email delivery: smtp (default) or an HTTPS provider (resend / brevo)
   "EMAIL_PROVIDER",

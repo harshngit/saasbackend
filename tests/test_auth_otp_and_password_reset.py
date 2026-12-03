@@ -483,6 +483,67 @@ def test_provider_errors_map_to_the_agreed_statuses():
         db.close()
 
 
+def test_msg91_http_200_is_not_success_unless_type_is_success():
+    """MSG91 answers many failures with HTTP 200 and {"type": "error"}; non-JSON and odd bodies never pass."""
+    phone = _phone()
+    staff = _user(_org(), "staff", phone=phone)
+    send_failures = [
+        (_Resp(200, None), 502),                                             # not JSON at all
+        (_Resp(200, ["success"]), 502),                                      # JSON but not an object
+        (_Resp(200, {"type": "error", "message": "Template not found"}), 502),
+        (_Resp(200, {"type": "error", "message": "Invalid authkey"}), 502),  # auth/config
+        (_Resp(200, {"type": "error", "message": "Something unforeseen"}), 502),
+        (_Resp(200, {"type": "error", "message": "Invalid mobile number"}), 400),
+        (_Resp(500, {"type": "success"}), 502),                              # type alone is not enough
+    ]
+    for failure, expected in send_failures:
+        _age_events(timedelta(days=3))
+        with _msg91(send=failure):
+            r = _send(phone)
+        assert r.status_code == expected, failure
+        assert "Template" not in r.text and "authkey" not in r.text.lower() and "unforeseen" not in r.text
+    # Verify: only an explicit success logs in; unknown shapes are provider trouble (502), not a failed attempt
+    verify_provider_trouble = [_Resp(200, None), _Resp(200, ["success"]), _Resp(200, {"type": "info"}),
+                               _msg91_error("Template not found"), _msg91_error("Invalid authkey"),
+                               _Resp(500, {"type": "success"})]
+    for failure in verify_provider_trouble:
+        with _msg91(verify=failure):
+            r = _verify(phone)
+        assert r.status_code == 502 and "tokens" not in r.text, failure
+    assert _row(staff.id).phone_verified is False
+    db = SessionLocal()
+    try:
+        assert db.query(AuthRateLimitEvent).filter(AuthRateLimitEvent.scope == "otp_verify_failure_phone").count() == 0
+    finally:
+        db.close()
+    # "Invalid OTP" wording is also the user's failed attempt
+    with _msg91(verify=_msg91_error("Invalid OTP")):
+        r = _verify(phone)
+    assert (r.status_code, r.json()) == (400, INVALID_OTP)
+
+
+def test_msg91_receives_the_canonical_number_in_every_spelling_and_the_configured_expiry():
+    phone = _phone()
+    _user(_org(), "staff", phone=phone)
+    with patch.multiple(settings, msg91_otp_expiry_minutes=15):
+        for spelling in (phone, f"+91{phone}", f"0{phone}", f"91{phone}", f"+91 {phone[:5]} {phone[5:]}"):
+            _age_events(timedelta(days=3))
+            with _msg91() as post:
+                assert _send(spelling).status_code == 200
+            params = post.call_args.kwargs["params"]
+            assert params["mobile"] == f"91{phone}" and params["otp_length"] == 6 and params["otp_expiry"] == 15
+
+
+def test_verify_rejects_non_six_digit_codes_before_calling_msg91():
+    phone = _phone()
+    _user(_org(), "staff", phone=phone)
+    with _msg91(verify=_approved) as post:
+        for code in ("12345", "1234567", "12ab56", "", " 123456", "١٢٣٤٥٦"):
+            r = _verify(phone, code)
+            assert (r.status_code, r.json()) == (400, INVALID_OTP), code
+    post.assert_not_called()
+
+
 def test_send_limits_resend_and_ip():
     phone = _phone()
     _user(_org(), "staff", phone=phone)
