@@ -33,6 +33,7 @@ STAFF_SORTABLE_FIELDS = {
     "created_at": User.created_at,
 }
 from app.schemas.auth import MessageResponse
+from app.schemas.bulk import BulkDelete, BulkDeleteResult
 from app.schemas.employee_profile import EmployeeProfileIn, EmployeeProfileOut
 from app.schemas.pagination import PaginatedResponse
 from app.schemas.staff_overview import LocationPing, LocationPingOut, StaffOverviewOut
@@ -710,6 +711,57 @@ def delete_employee_document(
     return employee_profile_service.build_profile(db, target)
 
 
+def _check_deletable(db: Session, admin: User, target: User) -> None:
+    """The rules one employee deletion must pass (nothing is written here)."""
+    # Blocking self-delete is also what keeps a firm from losing its last admin:
+    # the caller is an admin of this org, so a surviving admin is guaranteed.
+    if target.id == admin.id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You cannot delete your own account")
+    # An open loading means stock is still out on their vehicle — deleting the user
+    # would cascade those records away and lose the variance. Close it first.
+    open_loading = (
+        db.query(VehicleLoading)
+        .filter(VehicleLoading.delivery_partner_id == target.id, VehicleLoading.status == "active")
+        .first()
+    )
+    if open_loading is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"{target.name} has stock loaded on their vehicle. Close the loading (end-of-day) before deleting.",
+        )
+
+
+def _remove_user(db: Session, admin: User, target: User) -> None:
+    password_service.revoke_all_refresh_tokens(db, target.id)
+    activity_service.record(
+        db, admin.organization_id, admin, "employee", "Employee removed",
+        f"{target.name} ({target.employee_id}) was removed from the firm",
+    )
+    db.delete(target)
+
+
+@router.post("/bulk-delete", response_model=BulkDeleteResult)
+@router.delete("/bulk-delete", response_model=BulkDeleteResult)
+def bulk_delete_users(
+    payload: BulkDelete,
+    admin: User = Depends(_ADMIN),
+    _unlocked: User = Depends(require_unlocked_org),
+    db: Session = Depends(get_db),
+) -> BulkDeleteResult:
+    """Admin only: permanently remove several employees at once (1-100 ids).
+
+    All or nothing: every id must be an employee of this firm (404 otherwise) and pass
+    the same rules as DELETE /users/{id} -- not the admin themselves (400), no stock
+    still loaded on their vehicle (409) -- before anyone is deleted."""
+    targets = [_owned_user(db, uid, admin) for uid in dict.fromkeys(payload.ids)]
+    for target in targets:
+        _check_deletable(db, admin, target)
+    for target in targets:
+        _remove_user(db, admin, target)
+    db.commit()
+    return BulkDeleteResult(deleted=len(targets))
+
+
 @router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_user(
     user_id: str,
@@ -725,29 +777,7 @@ def delete_user(
     `system_preferences.account_status` to `inactive` instead when the history
     should stay attributed.
     """
-    # Blocking self-delete is also what keeps a firm from losing its last admin:
-    # the caller is an admin of this org, so a surviving admin is guaranteed.
     target = _owned_user(db, user_id, admin)
-    if target.id == admin.id:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You cannot delete your own account")
-
-    # An open loading means stock is still out on their vehicle — deleting the user
-    # would cascade those records away and lose the variance. Close it first.
-    open_loading = (
-        db.query(VehicleLoading)
-        .filter(VehicleLoading.delivery_partner_id == target.id, VehicleLoading.status == "active")
-        .first()
-    )
-    if open_loading is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="This user has stock loaded on their vehicle. Close the loading (end-of-day) before deleting.",
-        )
-
-    password_service.revoke_all_refresh_tokens(db, target.id)
-    activity_service.record(
-        db, admin.organization_id, admin, "employee", "Employee removed",
-        f"{target.name} ({target.employee_id}) was removed from the firm",
-    )
-    db.delete(target)
+    _check_deletable(db, admin, target)
+    _remove_user(db, admin, target)
     db.commit()
