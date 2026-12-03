@@ -1,9 +1,11 @@
 """Customer WhatsApp messages through MSG91: the order Bill and each payment Receipt, as PDF.
 
 When they go out (automatically):
-- Bill: once, when an order becomes "placed" (order_service.confirm_order / approval). It
-  shows what is paid so far, so an order paid in full at creation gets a "Payment Received"
-  bill and no separate receipt for that first payment.
+- Bill: once, when an order becomes "placed" (order_service.confirm_order / approval), if
+  something has already been paid -- the approved template confirms a payment ("your payment
+  of ₹{{2}} ... has been received"). The bill PDF shows paid so far and the balance, and that
+  first payment gets no separate receipt. An unpaid order's bill is "skipped" (its first
+  payment's receipt goes out instead); the bill PDF is still available to download.
 - Receipt: for every payment recorded against an order (payment_service.record -- every
   route that takes a payment goes through it). A partial payment gets a "Partially Paid"
   receipt; the payment that settles the order gets a "Fully Paid" one.
@@ -51,6 +53,9 @@ NOT_ON_WHATSAPP = "The customer's number could not receive the WhatsApp message"
 PROVIDER_CONFIG = "WhatsApp template or account settings were rejected by the provider"
 PROVIDER_DOWN = "WhatsApp provider is unavailable; try again later"
 DOCUMENT_FAILED = "The PDF could not be prepared"
+# The approved bill template says "your payment of ₹{{2}} ... has been received", so a bill
+# only goes out once something has been paid; the first payment's receipt covers the rest.
+BILL_UNPAID = "Nothing paid yet: the bill message confirms a payment, so the receipt will be sent when the customer pays"
 
 _PAYMENT_MODES = {
     "cash": "Cash", "upi": "UPI", "card": "Card", "bank_transfer": "Bank Transfer",
@@ -202,6 +207,8 @@ def send(db: Session, kind: str, org_id: str, order_id: str, payment_id: str | N
 
     if phone is None:
         return _finish(db, message, "skipped", NO_PHONE)
+    if kind == "bill" and _paid(db, order) <= 0:
+        return _finish(db, message, "skipped", BILL_UNPAID)
 
     try:
         doc, values, filename = (build_bill(db, order) if kind == "bill" else build_receipt(db, order, payment))

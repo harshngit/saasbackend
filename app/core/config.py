@@ -233,7 +233,7 @@ class Settings(BaseSettings):
     msg91_wa_language: str = "en"
     msg91_wa_namespace: str = ""             # only if MSG91's template code sample includes one
     msg91_wa_bill_template: str = "order_bill_pdf"
-    msg91_wa_bill_body_vars: str = "customer_name,order_number,order_date,store_name,amount"
+    msg91_wa_bill_body_vars: str = "customer_name,paid_amount,order_number,order_date,store_name"
     msg91_wa_receipt_template: str = "order_receipt_pdf"
     msg91_wa_receipt_body_vars: str = "customer_name,amount,order_number,payment_date,store_name"
 

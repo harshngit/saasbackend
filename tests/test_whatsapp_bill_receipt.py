@@ -100,6 +100,13 @@ def _order(f: dict, customer: dict, qty: int = 1, **extra) -> dict:
     return r.json()
 
 
+def _paid_order(f: dict, customer: dict, paid: float, qty: int = 1, method: str = "cash") -> dict:
+    """An order placed with money taken at once (counter sale): its bill goes out."""
+    status_ = "paid" if paid >= qty * 1000 else "partial"
+    return _order(f, customer, qty=qty, fulfilment_method="pickup", delivery_method="takeaway",
+                  payment_status=status_, paid_amount=paid, payment_method=method)
+
+
 def _pay(f: dict, order: dict, amount: float, method: str = "cash"):  # noqa: ANN202
     return client.post(f"/orders/{order['id']}/payments", json={"amount": amount, "payment_method": method},
                        headers=f["h"])
@@ -126,10 +133,10 @@ def _components(payload: dict) -> dict:
 # ------------------------------------------------------------------ bill
 
 
-def test_bill_sent_when_order_placed(wa):
+def test_bill_sent_when_order_placed_with_a_payment(wa):
     f = _firm()
     c = _customer(f)
-    order = _order(f, c)
+    order = _paid_order(f, c, paid=400)
     msgs = _messages(order["id"])
     assert [(m.kind, m.trigger, m.status) for m in msgs] == [("bill", "auto", "sent")]
     assert msgs[0].to_phone == f"+91{PHONE}" and msgs[0].provider_request_id == "req-123"
@@ -144,9 +151,16 @@ def test_bill_sent_when_order_placed(wa):
     assert comp["header_1"]["type"] == "document"
     assert comp["header_1"]["value"].startswith("https://api.example.com/files/")
     assert comp["header_1"]["filename"] == f"Bill-{order['order_number']}.pdf"
+    # Approved text: "Hi {{1}}, your payment of ₹{{2}} for order {{3}} on {{4}} has been received
+    # successfully. The bill for this purchase from {{5}} is attached for your reference."
     body = [comp[f"body_{i}"]["value"] for i in range(1, 6)]
-    assert body[0] == c["name"] and body[1] == order["order_number"] and body[3] == f["org_name"]
-    assert body[4] == "1,000.00"
+    assert body[0] == c["name"] and body[1] == "400.00" and body[2] == order["order_number"]
+    assert body[4] == f["org_name"] and len(body[3].split()) == 3  # e.g. "19 Nov 2026"
+    assert "body_6" not in comp
+    with SessionLocal() as db:
+        doc, _, _ = whatsapp_service.build_bill(db, db.get(SalesOrder, order["id"]))
+    assert doc["payment_summary"]["label"] == "PARTIALLY PAID"
+    assert ("Balance Due", "₹600.00", True) in doc["payment_summary"]["rows"]
     assert wa.call_args.kwargs["headers"]["authkey"] == "test-key"
 
     # The stored PDF is a real PDF, reachable without a login (the link WhatsApp downloads)
@@ -156,9 +170,7 @@ def test_bill_sent_when_order_placed(wa):
 
 def test_order_paid_in_full_at_creation_gets_one_paid_bill_and_no_receipt(wa):
     f = _firm()
-    order = _order(f, _customer(f), qty=2, fulfilment_method="pickup", delivery_method="takeaway",
-                   payment_status="paid",
-                   paid_amount=2000, payment_method="upi")
+    order = _paid_order(f, _customer(f), paid=2000, qty=2, method="upi")
     msgs = _messages(order["id"])
     assert [(m.kind, m.status) for m in msgs] == [("bill", "sent")]
     with SessionLocal() as db:
@@ -186,7 +198,7 @@ def test_partial_then_full_payment_each_get_a_receipt(wa):
     assert _pay(f, order, 2000).status_code == 200
     assert _pay(f, order, 3000, method="upi").status_code == 200
     msgs = _messages(order["id"])
-    assert [(m.kind, m.status) for m in msgs] == [("bill", "sent"), ("receipt", "sent"), ("receipt", "sent")]
+    assert [(m.kind, m.status) for m in msgs] == [("bill", "skipped"), ("receipt", "sent"), ("receipt", "sent")]
     first, second = msgs[1], msgs[2]
     assert first.payment_id != second.payment_id
 
@@ -276,7 +288,7 @@ def test_switched_off_sends_nothing(wa):
 def test_provider_errors_are_logged_sanitized_and_never_break_the_order(wa, response, reason):
     wa.return_value = response
     f = _firm()
-    order = _order(f, _customer(f))   # the order itself still succeeds
+    order = _paid_order(f, _customer(f), paid=500)   # the order itself still succeeds
     msgs = _messages(order["id"])
     assert [(m.status, m.error) for m in msgs] == [("failed", reason)]
     st = client.get(f"/orders/{order['id']}/whatsapp", headers=f["h"]).json()
@@ -286,7 +298,7 @@ def test_provider_errors_are_logged_sanitized_and_never_break_the_order(wa, resp
 def test_network_error_is_provider_down(wa):
     wa.side_effect = requests.ConnectionError("boom")
     f = _firm()
-    order = _order(f, _customer(f))
+    order = _paid_order(f, _customer(f), paid=500)
     assert [(m.status, m.error) for m in _messages(order["id"])] == [("failed", whatsapp_service.PROVIDER_DOWN)]
 
 
@@ -335,6 +347,44 @@ def test_endpoints_are_firm_scoped(wa):
 
 def test_automatic_send_happens_once_per_bill_and_payment(wa):
     f = _firm()
-    order = _order(f, _customer(f))
+    order = _paid_order(f, _customer(f), paid=1000)
     whatsapp_service._auto_send("bill", f["org_id"], order["id"], None, None)
     assert len(_messages(order["id"])) == 1 and wa.call_count == 1
+
+
+def test_request_matches_msg91_sample_including_namespace(wa):
+    """Shape copied from MSG91's own code sample for order_receipt_pdf (Templates -> <>)."""
+    f = _firm()
+    with patch.object(settings, "msg91_wa_namespace", "c7ddacff_b771_4f4f_9cb3_a8bc648642f1"):
+        order = _order(f, _customer(f), qty=2)
+        assert _pay(f, order, 500).status_code == 200
+    assert wa.call_args.args[0] == "https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/"
+    payload = _sent_payload(wa)
+    assert set(payload) == {"integrated_number", "content_type", "payload"}
+    assert payload["payload"]["messaging_product"] == "whatsapp" and payload["payload"]["type"] == "template"
+    tpl = _template(payload)
+    assert tpl["name"] == "order_receipt_pdf"
+    assert tpl["language"] == {"code": "en", "policy": "deterministic"}
+    assert tpl["namespace"] == "c7ddacff_b771_4f4f_9cb3_a8bc648642f1"
+    comp = _components(payload)
+    assert set(comp) == {"header_1", "body_1", "body_2", "body_3", "body_4", "body_5"}
+    assert set(comp["header_1"]) == {"filename", "type", "value"} and comp["header_1"]["type"] == "document"
+    assert all(comp[f"body_{i}"]["type"] == "text" for i in range(1, 6))
+
+
+def test_unpaid_order_bill_is_skipped_and_first_payment_gets_the_receipt(wa):
+    """The approved bill text confirms a payment, so an unpaid order gets no bill message."""
+    f = _firm()
+    order = _order(f, _customer(f), qty=2)
+    msgs = _messages(order["id"])
+    assert [(m.kind, m.status, m.error) for m in msgs] == [("bill", "skipped", whatsapp_service.BILL_UNPAID)]
+    assert wa.call_count == 0
+    r = client.post(f"/orders/{order['id']}/whatsapp/bill", headers=f["h"])
+    assert r.status_code == 200 and r.json()["status"] == "skipped" and r.json()["error"] == whatsapp_service.BILL_UNPAID
+    assert client.get(f"/orders/{order['id']}/bill/pdf", headers=f["h"]).status_code == 200  # still downloadable
+    assert _pay(f, order, 700).status_code == 200
+    assert [(m.kind, m.status) for m in _messages(order["id"])][-1] == ("receipt", "sent")
+    # Now that something is paid, a manual bill goes out with the paid amount
+    r = client.post(f"/orders/{order['id']}/whatsapp/bill", headers=f["h"])
+    assert r.json()["status"] == "sent"
+    assert _components(_sent_payload(wa))["body_2"]["value"] == "700.00"
