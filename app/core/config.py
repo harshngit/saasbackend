@@ -222,6 +222,21 @@ class Settings(BaseSettings):
     msg91_otp_template_id: str = ""  # MSG91 template id (OTP -> Templates), NOT the 19-digit DLT id
     msg91_otp_expiry_minutes: int = 10  # must match DLT text "valid for 10 minutes"
 
+    # --- Customer WhatsApp: order bill + payment receipt PDFs (MSG91 WhatsApp) ---
+    # Off by default. Sends only when WHATSAPP_ENABLED is true AND the MSG91 AuthKey (shared
+    # with OTP) and the WhatsApp number are set, and WhatsApp can download the PDF: R2 storage
+    # (a presigned link) or PUBLIC_BASE_URL (https://<api>/files/{id}). Per firm it also needs the notifications.whatsapp_delivery
+    # plan feature. Template body variables are listed in order, by name -- see
+    # whatsapp_service.BODY_VALUES for the names that can be used.
+    whatsapp_enabled: bool = False
+    msg91_whatsapp_number: str = ""          # MSG91 integrated number, e.g. 917981182186
+    msg91_wa_language: str = "en"
+    msg91_wa_namespace: str = ""             # only if MSG91's template code sample includes one
+    msg91_wa_bill_template: str = "order_bill_pdf"
+    msg91_wa_bill_body_vars: str = "customer_name,paid_amount,order_number,order_date,store_name"
+    msg91_wa_receipt_template: str = "order_receipt_pdf"
+    msg91_wa_receipt_body_vars: str = "customer_name,amount,order_number,payment_date,store_name"
+
     # Request header carrying the real client IP when the app sits behind a proxy that
     # sets it (Cloudflare: CF-Connecting-IP). Empty = use the socket peer address. Only
     # set it when clients cannot reach the app without passing through that proxy.
@@ -256,6 +271,17 @@ class Settings(BaseSettings):
         return bool(
             self.r2_account_id and self.r2_access_key_id
             and self.r2_secret_access_key and self.r2_bucket_name
+        )
+
+    @property
+    def whatsapp_configured(self) -> bool:
+        """Customer WhatsApp messages only go out once switched on and fully configured."""
+        return bool(
+            self.whatsapp_enabled
+            and self.msg91_auth_key.strip()
+            and self.msg91_whatsapp_number.strip()
+            # a link WhatsApp can download the PDF from: R2 (presigned) or the public API host
+            and (self.r2_configured or self.public_base_url.strip())
         )
 
     @property

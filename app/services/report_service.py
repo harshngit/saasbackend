@@ -2548,8 +2548,11 @@ def _inventory_summary(db: Session, org_id: str, df: datetime | None, dt: dateti
         _verify_tenant_entity(db, org_id, Product, product_id, "Product")
 
     # Query warehouse stock
+    # Only inventory-tracked products count towards the stock summary; a product switched to
+    # Track Inventory OFF keeps its rows and movement history but is no longer a stock item.
     q = db.query(WarehouseStock).join(Product, Product.id == WarehouseStock.product_id).filter(
         WarehouseStock.organization_id == org_id,
+        Product.inventory_tracking.is_(True),
     )
 
     if warehouse_id:

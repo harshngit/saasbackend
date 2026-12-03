@@ -33,6 +33,7 @@ from app.models.organization_override import (
     OrganizationLimitOverride,
 )
 from app.models.organization_theme import OrganizationTheme
+from app.models.whatsapp_message import WhatsAppMessage
 from app.models.org_payment_gateway import OrgPaymentGateway
 from app.models.invoice_payment_link import InvoicePaymentLink
 from app.models.purchase_invoice import (
@@ -173,6 +174,7 @@ __all__ = [
     "CustomerPayment",
     "PaymentSplit",
     "VoidedCustomerPayment",
+    "WhatsAppMessage",
     "PurchaseInvoice",
     "PurchaseInvoiceItem",
     "SupplierInvoice",

@@ -494,10 +494,13 @@ def _stock_watch(
         for product_id, inventory in (
             db.query(ProductVariant.product_id, ProductVariant.inventory)
             .join(Product, Product.id == ProductVariant.product_id)
-            .filter(Product.organization_id == eff_org)
+            .filter(Product.organization_id == eff_org, Product.inventory_tracking.is_(True))
         ):
             variant_stock[product_id] = variant_stock.get(product_id, 0) + (inventory or 0)
-    for product in db.query(Product).filter(Product.organization_id == eff_org).with_entities(
+    # Track Inventory OFF products have no stock to watch: never "out of stock" / "low".
+    for product in db.query(Product).filter(
+        Product.organization_id == eff_org, Product.inventory_tracking.is_(True)
+    ).with_entities(
         Product.id, Product.name, Product.total_inventory, Product.minimum_stock_level
     ):
         minimum = product.minimum_stock_level

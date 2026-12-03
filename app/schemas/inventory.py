@@ -27,6 +27,10 @@ class InventoryItemOut(BaseModel):
     total_inventory: int          # base stock (no-variant products)
     total_stock: int              # effective available stock
     is_active: bool
+    # The product's own Track Inventory setting (Product.inventory_tracking), not a copy.
+    # Always true on the stock board, which lists tracked products only; the detail
+    # endpoint can return an untracked product, with false.
+    inventory_tracking: bool = True
     variations: list[VariantStock]
     # The product's own image, so the stock screens need no extra /products call. Read from
     # Product.display_image (cover image, else first additional image); a dict input -- e.g.

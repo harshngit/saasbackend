@@ -285,6 +285,10 @@ def record(
     except Exception as exc:
         raise ValueError(f"Failed to post payment to general ledger: {exc}") from exc
 
+    # WhatsApp receipt to the customer -- sent only after the caller's transaction commits.
+    from app.services import whatsapp_service
+    whatsapp_service.queue_receipt(db, payment)
+
     return payment
 
 

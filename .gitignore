@@ -47,3 +47,5 @@ node_modules/
 # Output of scripts/data_audit.py and scripts/fix_delivery_customers.py (contains customer data)
 audit_out/
 *.audit.jsonl
+Bill Sample.pdf
+Receipt Sample.pdf

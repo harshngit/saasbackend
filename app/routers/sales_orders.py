@@ -1076,6 +1076,8 @@ def approve_order(
         )
     order.status = "placed"
     order.approved_at = datetime.now(timezone.utc)
+    from app.services import whatsapp_service
+    whatsapp_service.queue_bill(db, order, requested_by=user.id)
     db.commit()
     db.refresh(order)
     return _order_out(db, order)
