@@ -157,11 +157,51 @@ def _row(
     return row
 
 
+# ------------------------- Track Inventory OFF ------------------------------
+# A product with inventory_tracking = false is not a stock item. Order, billing,
+# delivery, return and purchase flows leave its stock alone: no availability check,
+# no reservation, no movement, no warehouse row. Its historical rows and movements are
+# kept as they are. The flag is read when the operation happens, so a product switched
+# OFF stops moving from then on, and one switched back ON is a stock item again.
+# Explicit stock operations (manual adjust / set stock, warehouse transfers) pass
+# include_untracked / respect_tracking=False and behave exactly as before.
+
+NO_TRACKING_SNAPSHOT = {"batch_number": None, "expiry_date": None, "serial_numbers": []}
+
+
+def untracked_product_ids(db: Session, product_ids) -> set[str]:  # noqa: ANN001
+    """The given products that have Track Inventory OFF (one query)."""
+    ids = {pid for pid in product_ids if pid}
+    if not ids:
+        return set()
+    return {
+        pid for (pid,) in db.query(Product.id).filter(
+            Product.id.in_(ids), Product.inventory_tracking.is_(False)
+        )
+    }
+
+
+def tracks_stock(db: Session, product_id: str | None) -> bool:
+    """False only for an existing product with Track Inventory OFF."""
+    if not product_id:
+        return True
+    return product_id not in untracked_product_ids(db, [product_id])
+
+
+def _pair(item) -> tuple[str | None, str | None]:  # noqa: ANN001
+    if isinstance(item, dict):
+        return item.get("product_id"), item.get("variant_id")
+    if isinstance(item, (tuple, list)) and len(item) >= 2:
+        return item[0], item[1]
+    return getattr(item, "product_id", None), getattr(item, "variant_id", None)
+
+
 def lock_stock_items(
     db: Session,
     org_id: str,
     warehouse_id: str,
     items: list[dict | tuple[str, str | None]],
+    include_untracked: bool = False,
 ) -> list[WarehouseStock]:
     """Acquire pessimistic row-level locks on warehouse stock rows in a deterministic order.
 
@@ -173,6 +213,13 @@ def lock_stock_items(
     """
     if not warehouse_id or not items:
         return []
+    if not include_untracked:
+        # Track Inventory OFF products get no warehouse row and no lock.
+        skip = untracked_product_ids(db, [_pair(i)[0] for i in items])
+        if skip:
+            items = [i for i in items if _pair(i)[0] not in skip]
+            if not items:
+                return []
 
     # Extract unique (product_id, variant_id)
     unique_pairs: set[tuple[str, str | None]] = set()
@@ -405,8 +452,12 @@ def adjust_on_hand(
     created_by: str | None = None,
     batch: dict | None = None,
     serial_numbers: list[str] | None = None,
+    respect_tracking: bool = True,
 ) -> float:
     """Move physical stock and record it in the ledger. Returns the new on-hand.
+
+    A Track Inventory OFF product is left alone (nothing moves, 0.0 is returned) unless
+    the caller passes respect_tracking=False (manual adjustments, transfers).
 
     Every caller goes through here so the warehouse row, the legacy catalog
     counters and the stock_movements ledger can never drift apart.
@@ -417,6 +468,7 @@ def adjust_on_hand(
     return move_tracked(
         db, org_id, warehouse_id, product_id, variant_id, delta, movement_type,
         note=note, created_by=created_by, batch=batch, serial_numbers=serial_numbers,
+        respect_tracking=respect_tracking,
     )[0]
 
 
@@ -432,13 +484,18 @@ def move_tracked(
     created_by: str | None = None,
     batch: dict | None = None,
     serial_numbers: list[str] | None = None,
+    respect_tracking: bool = True,
 ) -> tuple[float, dict]:
     """The same movement, and the batch / serials it actually moved.
 
     Returns `(on_hand, {batch_number, expiry_date, serial_numbers})`. A sale keeps that
     snapshot on its line, so an invoice or a challan can say which lot went out and
     which units — which is the whole point of tracking them.
+
+    Track Inventory OFF (and respect_tracking): no movement, returns (0.0, no lot/serials).
     """
+    if respect_tracking and not tracks_stock(db, product_id):
+        return 0.0, dict(NO_TRACKING_SNAPSHOT)
     _row(db, org_id, warehouse_id, product_id, variant_id)
     # See lock_stock_items() above: lazyload() keeps the eager-joined `warehouse`
     # relationship out of this FOR UPDATE statement so Postgres doesn't see it
@@ -523,6 +580,9 @@ class BatchStockMove:
     def __init__(self, db: Session, org_id: str, warehouse_id: str, keys) -> None:  # noqa: ANN001
         self.db, self.org_id, self.warehouse_id = db, org_id, warehouse_id
         keys = list(dict.fromkeys((pid, vid) for pid, vid in keys if pid))
+        # Track Inventory OFF products: no row, no lock, and move() is a no-op for them.
+        self.untracked = untracked_product_ids(db, [pid for pid, _ in keys])
+        keys = [(pid, vid) for pid, vid in keys if pid not in self.untracked]
         self.rows = {
             (r.product_id, r.variant_id): r
             for r in lock_stock_items(db, org_id, warehouse_id, [{"product_id": p, "variant_id": v} for p, v in keys])
@@ -539,6 +599,9 @@ class BatchStockMove:
         ) if product_ids else []
         self.moved: set[tuple] = set()
 
+    def tracks(self, product_id: str) -> bool:
+        return product_id not in self.untracked
+
     def on_hand(self, product_id: str, variant_id: str | None) -> float:
         row = self.rows.get((product_id, variant_id))
         return round(row.on_hand_quantity or 0, 3) if row is not None else 0.0
@@ -554,6 +617,8 @@ class BatchStockMove:
              created_by: str | None = None, batch: dict | None = None,
              serial_numbers: list[str] | None = None) -> tuple[float, dict]:
         db, org_id, warehouse_id = self.db, self.org_id, self.warehouse_id
+        if product_id in self.untracked:
+            return 0.0, dict(NO_TRACKING_SNAPSHOT)
         row = self.rows[(product_id, variant_id)]
         before = row.on_hand_quantity or 0
         row.on_hand_quantity = round((row.on_hand_quantity or 0) + delta, 3)
@@ -655,8 +720,12 @@ def shortages(db: Session, warehouse_id: str, wanted: list[dict], figures_out: d
     `figures_out`, when given, receives the stock figures read for the check (keyed
     (warehouse_id, product_id, variant_id)), for reserve_for_order to reuse.
     """
+    # Track Inventory OFF products are never short: they have no stock to check.
+    skip = untracked_product_ids(db, [line["product_id"] for line in wanted])
     needed: dict[tuple[str, str | None], float] = {}
     for line in wanted:
+        if line["product_id"] in skip:
+            continue
         key = (line["product_id"], line.get("variant_id"))
         needed[key] = needed.get(key, 0) + (line.get("quantity") or 0)
 
@@ -695,8 +764,10 @@ def reserve_for_order(
     stock row locks). The availability after the holds is then that minus what this order
     holds, with no second read; without it the figures are read again."""
     held = []
+    # Track Inventory OFF lines hold nothing.
+    skip = untracked_product_ids(db, [item.product_id for item in order.items])
     for item in order.items:
-        if not item.product_id or not item.quantity:
+        if not item.product_id or not item.quantity or item.product_id in skip:
             continue
         reservation = StockReservation(
             organization_id=order.organization_id,

@@ -58,7 +58,9 @@ def _apply_movement(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="variant_id is not a variant of this product")
     org_id = product.organization_id
     warehouse = stock_service.default_warehouse(db, org_id)
-    stock_service.lock_stock_items(db, org_id, warehouse.id, [(product.id, variant_id)])
+    stock_service.lock_stock_items(
+        db, org_id, warehouse.id, [(product.id, variant_id)], include_untracked=True
+    )
     current = stock_service.on_hand(db, warehouse.id, product.id, variant_id)
     if current + delta < 0:
         raise HTTPException(
@@ -79,7 +81,7 @@ def _apply_movement(
     try:
         stock_service.adjust_on_hand(
             db, org_id, warehouse.id, product.id, variant_id, delta, movement_type,
-            note=note, created_by=user.id,
+            note=note, created_by=user.id, respect_tracking=False,
         )
     except tracking_service.TrackingError as exc:
         db.rollback()
@@ -300,7 +302,9 @@ def set_stock(
     # Lock first, then read the total: two "set to N" requests at once must not both
     # compute their difference from the same starting figure.
     warehouse = stock_service.default_warehouse(db, org_id)
-    stock_service.lock_stock_items(db, org_id, warehouse.id, [(product.id, payload.variant_id)])
+    stock_service.lock_stock_items(
+        db, org_id, warehouse.id, [(product.id, payload.variant_id)], include_untracked=True
+    )
     if payload.variant_id is not None:
         variant = db.get(ProductVariant, payload.variant_id)
         if variant is None or variant.product_id != product.id:

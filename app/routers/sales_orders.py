@@ -1474,7 +1474,11 @@ def confirm_order_pickup(
         if qty > 0 and item.product_id:
             key = (item.product_id, item.variant_id)
             needed[key] = needed.get(key, 0.0) + qty
+    # Track Inventory OFF products have no stock to check (and adjust_on_hand skips them).
+    untracked = stock_service.untracked_product_ids(db, [pid for pid, _ in needed])
     for (product_id, variant_id), qty in needed.items():
+        if product_id in untracked:
+            continue
         held = stock_service.on_hand(db, order.warehouse_id, product_id, variant_id)
         if qty > held + 0.001:
             name = next(i.product_name for i in order.items if i.product_id == product_id and i.variant_id == variant_id)

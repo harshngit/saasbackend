@@ -383,7 +383,10 @@ def _delivery_out(
         var = orm_item.variant if orm_item else None
         line_out.uom = prod.uom if prod and prod.uom else None
         line_out.weight_kg = delivery_service.compute_weight_kg(prod, var)
-        if resolved_wh and line_out.product_id:
+        if prod is not None and not prod.inventory_tracking:
+            # Track Inventory OFF: no stock figure applies (and none is checked on load).
+            line_out.warehouse_available = None
+        elif resolved_wh and line_out.product_id:
             line_out.warehouse_available = delivery_service.available_for_delivery_line(
                 db,
                 resolved_wh.id,

@@ -320,7 +320,8 @@ def dispatch_transfer(
     #    reads figures no other request can change before this one commits.
     stock_service.lock_stock_items(
         db, org_id, source_wh.id,
-        [{"product_id": i.product_id, "variant_id": i.variant_id} for i in transfer.items]
+        [{"product_id": i.product_id, "variant_id": i.variant_id} for i in transfer.items],
+        include_untracked=True,
     )
 
     # 2. Validate available stock for all items, under the lock
@@ -346,6 +347,7 @@ def dispatch_transfer(
             movement_type="transfer_out",
             note=f"Transfer Dispatch {transfer.transfer_number}",
             created_by=user.id,
+            respect_tracking=False,
         )
 
     transfer.status = "in_transit"
@@ -386,7 +388,8 @@ def receive_transfer(
     # Lock stock rows at destination
     stock_service.lock_stock_items(
         db, org_id, dest_wh.id,
-        [{"product_id": i.product_id, "variant_id": i.variant_id} for i in transfer.items]
+        [{"product_id": i.product_id, "variant_id": i.variant_id} for i in transfer.items],
+        include_untracked=True,
     )
 
     # Credit stock to destination warehouse
@@ -401,6 +404,7 @@ def receive_transfer(
             movement_type="transfer_in",
             note=f"Transfer Receipt {transfer.transfer_number}",
             created_by=user.id,
+            respect_tracking=False,
         )
 
     transfer.status = "received"
