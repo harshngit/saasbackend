@@ -689,7 +689,7 @@ def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db))
 
 _OTP_SEND_GENERIC = "If this number is registered, an OTP has been sent."
 _OTP_INVALID = "Invalid or expired OTP"
-_OTP_CODE = re.compile(r"\d{6}")
+_OTP_CODE = re.compile(r"[0-9]{6}")  # ASCII digits only (\d would also accept e.g. Arabic-Indic digits)
 
 
 def _otp_phone(raw: str) -> str:
