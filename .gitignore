@@ -7,6 +7,8 @@ venv/
 
 # Env & local DB
 .env
+# plain (no-dot) env file holding local secrets - never commit
+env
 *.db
 *.sqlite3
 
