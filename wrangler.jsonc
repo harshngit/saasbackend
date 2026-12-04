@@ -12,7 +12,7 @@
 
   "vars": {
     "ENABLE_DOCS": "true",
-    "BUILD_TAG": "edc5de5",
+    "BUILD_TAG": "2c8f3a7",
     "MSG91_WA_NAMESPACE": "c7ddacff_b771_4f4f_9cb3_a8bc648642f1",
     "MSG91_WA_RECEIPT_BODY_VARS": "customer_name,amount,order_number,payment_date,store_name",
     "MSG91_WA_INVOICE_TEMPLATE": "order_invoice_pdf",
