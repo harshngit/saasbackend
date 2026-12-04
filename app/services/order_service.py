@@ -461,9 +461,6 @@ def confirm_order(db: Session, user: User, order: SalesOrder) -> tuple[SalesOrde
         },
         required_permission="sales_orders:view",
     )
-    # WhatsApp bill to the customer -- sent only after the caller's transaction commits.
-    from app.services import whatsapp_service
-    whatsapp_service.queue_bill(db, order, requested_by=user.id)
     return order, warnings
 
 

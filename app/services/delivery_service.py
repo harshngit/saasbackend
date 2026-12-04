@@ -1347,6 +1347,9 @@ def _settle_order_fulfilment(db: Session, order: SalesOrder, actor_id: str | Non
     else:
         order.fulfilment_status = "partially_delivered"
         order.status = "processing"
+    # Every confirmed delivery, part or full: WhatsApp any of the order's invoices not sent yet.
+    from app.services import whatsapp_service
+    whatsapp_service.queue_invoice(db, order)
 
 
 def delivery_list_context(db: Session, deliveries: list[Delivery]) -> dict:
