@@ -2,7 +2,7 @@
 
 Layout follows the agreed samples ("pdf samples/Bill Sample.pdf" and "Receipt Sample.pdf"):
 title, green tick, a green "Payment Received!" box with the amount, an info list, the items
-with their images, the totals, a "Thank you!" and the BEAS Suite mark. Bills and receipts
+with their images, the totals, a "Thank you!" (DM Sans Bold) and the BEAS Suite logo. Bills and receipts
 also show what has been paid so far and what is still due, so a partial payment and the
 payment that completes the order each get their own, up-to-date document.
 
@@ -20,6 +20,8 @@ from fpdf import FPDF
 from fpdf.enums import XPos, YPos
 
 _FONT_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts" / "dm-sans"
+_LOGO = Path(__file__).resolve().parent.parent / "assets" / "images" / "beas-suite-logo.png"
+_LOGO_RATIO = 446 / 600    # height / width of the logo file (trimmed to the artwork)
 _FAMILY = "dmsans"
 
 PAGE_W = 120.0      # mm -- a phone-shaped page, like the samples
@@ -134,6 +136,16 @@ def _gift(pdf: _Pdf, x: float, y: float) -> None:
     pdf.rect(x - 0.3, y + 0.5, 5.2, 1.3, style="F")
     pdf.set_fill_color(255, 255, 255)
     pdf.rect(x + 2.0, y + 0.5, 0.6, 4.3, style="F")
+
+
+def _sparkles(pdf: _Pdf, x: float, cy: float, direction: int) -> None:
+    """Three short strokes fanning out from (x, cy): up, level and down. direction -1 = left."""
+    pdf.set_draw_color(*GREEN)
+    pdf.set_line_width(0.55)
+    d = direction
+    pdf.line(x, cy - 1.6, x + d * 2.6, cy - 3.0)
+    pdf.line(x + d * 0.4, cy, x + d * 3.4, cy)
+    pdf.line(x, cy + 1.6, x + d * 2.6, cy + 3.0)
 
 
 def _image(pdf: _Pdf, data: bytes | None, x: float, y: float, size: float) -> None:
@@ -271,29 +283,22 @@ def _render(doc: dict, height: float) -> tuple[_Pdf, float]:
             ry += 6.5
         y += box_h + 5
 
-    # Thank you
+    # Thank you -- DM Sans Bold, with the sample's green sparkle marks either side
     pdf.set_y(y)
-    pdf.centred("Thank you!", 24, "I", GREEN_DARK, h=11)
+    pdf.font(26, "B", GREEN_DARK)
+    text_w = pdf.get_string_width("Thank you!")
+    pdf.centred("Thank you!", 26, "B", GREEN_DARK, h=13)
+    _sparkles(pdf, PAGE_W / 2 - text_w / 2 - 3.5, y + 6.8, -1)
+    _sparkles(pdf, PAGE_W / 2 + text_w / 2 + 3.5, y + 6.8, 1)
+    pdf.set_y(y + 14)
     pdf.centred("Thank you for your order.", 8.5, colour=MUTED, h=4.5)
     pdf.centred(doc["keep_note"], 8.5, colour=MUTED, h=4.5)
-    y = pdf.get_y() + 6
+    y = pdf.get_y() + 4.5
 
-    # BEAS Suite mark
-    pdf.set_y(y)
-    pdf.font(15, "B", SLATE)
-    beas_w = pdf.get_string_width("BEAS ")
-    pdf.font(15, "", SLATE)
-    suite_w = pdf.get_string_width("Suite")
-    x = (PAGE_W - beas_w - suite_w) / 2
-    pdf.font(15, "B", SLATE)
-    pdf.set_xy(x, y)
-    pdf.cell(beas_w, 7, "BEAS ")
-    pdf.font(15, "", SLATE)
-    pdf.cell(suite_w, 7, "Suite")
-    y += 8
-    pdf.set_y(y)
-    pdf.centred(doc.get("generated_note", ""), 6.5, colour=MUTED, h=3.5)
-    return pdf, pdf.get_y()
+    # BEAS Suite logo, centred, a third of the page wide (as in the sample)
+    logo_w = PAGE_W * 0.33
+    pdf.image(str(_LOGO), x=(PAGE_W - logo_w) / 2, y=y, w=logo_w, h=logo_w * _LOGO_RATIO)
+    return pdf, y + logo_w * _LOGO_RATIO
 
 
 def render(doc: dict) -> bytes:
