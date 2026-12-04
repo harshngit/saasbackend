@@ -2501,6 +2501,8 @@ def update_delivery_status(
         order.fulfilment_status = "delivered"
         order.status = "completed"
         order.reject_reason = None
+        from app.services import whatsapp_service
+        whatsapp_service.queue_invoice(db, order)
         
         # If source is vehicle stock, increment driver's loading delivered_qty
         if order.source == "delivery_vehicle" and order.assigned_delivery_partner_id:

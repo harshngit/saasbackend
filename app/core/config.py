@@ -222,7 +222,7 @@ class Settings(BaseSettings):
     msg91_otp_template_id: str = ""  # MSG91 template id (OTP -> Templates), NOT the 19-digit DLT id
     msg91_otp_expiry_minutes: int = 10  # must match DLT text "valid for 10 minutes"
 
-    # --- Customer WhatsApp: order bill + payment receipt PDFs (MSG91 WhatsApp) ---
+    # --- Customer WhatsApp: payment receipt + delivered-order invoice PDFs (MSG91 WhatsApp) ---
     # Off by default. Sends only when WHATSAPP_ENABLED is true AND the MSG91 AuthKey (shared
     # with OTP) and the WhatsApp number are set, and WhatsApp can download the PDF: R2 storage
     # (a presigned link) or PUBLIC_BASE_URL (https://<api>/files/{id}). Per firm it also needs the notifications.whatsapp_delivery
@@ -232,8 +232,8 @@ class Settings(BaseSettings):
     msg91_whatsapp_number: str = ""          # MSG91 integrated number, e.g. 917981182186
     msg91_wa_language: str = "en"
     msg91_wa_namespace: str = ""             # only if MSG91's template code sample includes one
-    msg91_wa_bill_template: str = "order_bill_pdf"
-    msg91_wa_bill_body_vars: str = "customer_name,paid_amount,order_number,order_date,store_name"
+    msg91_wa_invoice_template: str = "order_invoice_pdf"
+    msg91_wa_invoice_body_vars: str = "customer_name,order_number,store_name,invoice_number"
     msg91_wa_receipt_template: str = "order_receipt_pdf"
     msg91_wa_receipt_body_vars: str = "customer_name,amount,order_number,payment_date,store_name"
 

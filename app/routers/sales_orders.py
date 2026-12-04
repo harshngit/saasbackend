@@ -997,6 +997,8 @@ def create_order(
             order.delivery_proof_url = payload.delivery_proof_url
         order.status = "completed"
         order.fulfilment_status = "delivered"
+        from app.services import whatsapp_service
+        whatsapp_service.queue_invoice(db, order)
 
     if customer:
         customer.recompute_outstanding()
@@ -1076,8 +1078,6 @@ def approve_order(
         )
     order.status = "placed"
     order.approved_at = datetime.now(timezone.utc)
-    from app.services import whatsapp_service
-    whatsapp_service.queue_bill(db, order, requested_by=user.id)
     db.commit()
     db.refresh(order)
     return _order_out(db, order)
@@ -1514,6 +1514,8 @@ def confirm_order_pickup(
     order.fulfilment_status = "delivered"
     order.status = "completed"
     notification_service.notify_order_status_changed(db, order, previous_status, actor_id=user.id)
+    from app.services import whatsapp_service
+    whatsapp_service.queue_invoice(db, order)
     if payload:
         if payload.collected_by:
             order.collected_by = payload.collected_by

@@ -1,4 +1,4 @@
-"""One WhatsApp message (order bill or payment receipt) sent, or attempted, to a customer.
+"""One WhatsApp message (payment receipt or delivered-order invoice) sent, or attempted, to a customer.
 
 The table is created by alembic/pending/..._whatsapp_messages.py. Until that is released,
 whatsapp_service.log_available() is False and no WhatsApp message is sent at all (nothing
@@ -11,7 +11,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
 
-WHATSAPP_KINDS = ("bill", "receipt")
+# "bill" rows may exist from before bills were replaced by the invoice; none are made now.
+WHATSAPP_KINDS = ("receipt", "invoice", "bill")
 WHATSAPP_TRIGGERS = ("auto", "manual")
 # queued -> sent | failed | skipped. "sent" means MSG91 accepted it, not that it was read.
 WHATSAPP_STATUSES = ("queued", "sent", "failed", "skipped")
@@ -38,11 +39,11 @@ class WhatsAppMessage(Base):
     order_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("sales_orders.id", ondelete="CASCADE"), nullable=False
     )
-    # The payment a receipt is for (a bill has none). A plain id, not a foreign key: voiding
-    # deletes the payment row, and the message history must survive that.
+    # The payment a receipt is for, or the invoice an "invoice" message is for. A plain id,
+    # not a foreign key: voiding deletes the payment row, and the history must survive that.
     payment_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     customer_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    kind: Mapped[str] = mapped_column(String(20), nullable=False)           # bill | receipt
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)           # receipt | invoice
     trigger: Mapped[str] = mapped_column(String(20), nullable=False)        # auto | manual
     template: Mapped[str] = mapped_column(String(100), nullable=False)
     to_phone: Mapped[str | None] = mapped_column(String(20), nullable=True)  # E.164, +91XXXXXXXXXX

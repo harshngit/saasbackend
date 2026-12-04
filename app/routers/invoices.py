@@ -439,6 +439,9 @@ def invoice_order(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to post invoice to general ledger: {exc}",
         ) from exc
+    # Invoiced after the order was delivered: WhatsApp the invoice (after the commit).
+    from app.services import whatsapp_service
+    whatsapp_service.queue_invoice(db, order, invoice.id)
     if not commit:
         db.flush()
         return invoice
@@ -915,6 +918,39 @@ def _with_pdf_overrides(
     return settings
 
 
+def invoice_pdf_bytes(db: Session, org, invoice: Invoice, settings: dict | None = None,  # noqa: ANN001
+                      format: str = "detailed") -> bytes:
+    """The invoice PDF exactly as GET /invoices/{id}/pdf builds it: the firm's own invoice
+    settings (template, logo, signature, QR, stamp, letterhead) and the item images.
+    Also used for the invoice sent on WhatsApp when an order is delivered."""
+    from app.core.pdf_docs import invoice_detailed_pdf, invoice_simple_pdf  # lazy: fpdf is only loaded when a PDF is actually built
+
+    org_id = org.id
+    settings = settings if settings is not None else workflow.invoice_settings(org)
+    builder = invoice_simple_pdf if format == "simple" else invoice_detailed_pdf
+
+    item_images: dict[str, bytes] = {}
+    for itm in invoice.items:
+        img_url = itm.product_image_url
+        if img_url:
+            data = _resolve_file_reference(db, org_id, img_url)
+            if data is not None:
+                item_images[itm.id] = data
+
+    return builder(
+        org,
+        invoice.customer,
+        invoice,
+        settings,
+        logo=_resolve_logo_file(db, org_id, org, settings),
+        signature=_resolve_signature_file(db, org_id, org, settings),
+        qr=_resolve_qr_file(db, org_id, org, settings),
+        stamp=_resolve_stamp_file(db, org_id, org, settings),
+        letterhead=_resolve_letterhead_file(db, org_id, org),
+        item_images=item_images,
+    )
+
+
 @router.get("/{id}/pdf")
 def download_invoice_pdf(
     id: str,
@@ -956,30 +992,7 @@ def download_invoice_pdf(
     settings = _with_pdf_overrides(
         workflow.invoice_settings(user.organization), template_variant, thermal_layout
     )
-    from app.core.pdf_docs import invoice_detailed_pdf, invoice_simple_pdf  # lazy: fpdf is only loaded when a PDF is actually built
-
-    builder = invoice_simple_pdf if format == "simple" else invoice_detailed_pdf
-
-    item_images: dict[str, bytes] = {}
-    for itm in invoice.items:
-        img_url = itm.product_image_url
-        if img_url:
-            data = _resolve_file_reference(db, org_id, img_url)
-            if data is not None:
-                item_images[itm.id] = data
-
-    pdf_bytes = builder(
-        user.organization,
-        invoice.customer,
-        invoice,
-        settings,
-        logo=_resolve_logo_file(db, org_id, user.organization, settings),
-        signature=_resolve_signature_file(db, org_id, user.organization, settings),
-        qr=_resolve_qr_file(db, org_id, user.organization, settings),
-        stamp=_resolve_stamp_file(db, org_id, user.organization, settings),
-        letterhead=_resolve_letterhead_file(db, org_id, user.organization),
-        item_images=item_images,
-    )
+    pdf_bytes = invoice_pdf_bytes(db, user.organization, invoice, settings, format)
 
     return Response(
         content=pdf_bytes,

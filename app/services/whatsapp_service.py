@@ -1,14 +1,17 @@
-"""Customer WhatsApp messages through MSG91: the order Bill and each payment Receipt, as PDF.
+"""Customer WhatsApp messages through MSG91: each payment Receipt and the order's Invoice, as PDF.
 
 When they go out (automatically):
-- Bill: once, when an order becomes "placed" (order_service.confirm_order / approval), if
-  something has already been paid -- the approved template confirms a payment ("your payment
-  of ₹{{2}} ... has been received"). The bill PDF shows paid so far and the balance, and that
-  first payment gets no separate receipt. An unpaid order's bill is "skipped" (its first
-  payment's receipt goes out instead); the bill PDF is still available to download.
 - Receipt: for every payment recorded against an order (payment_service.record -- every
   route that takes a payment goes through it). A partial payment gets a "Partially Paid"
   receipt; the payment that settles the order gets a "Fully Paid" one.
+- Invoice: whenever a delivery is confirmed -- partial or full -- (and on pickup / "Delivered"),
+  each of the order's invoices not sent yet -- the same PDF GET /invoices/{id}/pdf gives
+  (format=detailed, the firm's own invoice settings). An invoice made after something was
+  delivered (e.g. a per-delivery invoice) goes out when it is made. Credit notes and
+  returned invoices are never sent.
+  Each invoice goes out automatically at most once; the order screen can send it again.
+  On the message row, payment_id holds the invoice id for kind "invoice" (no new column);
+  the API shows it as invoice_id.
 
 How: the request only *queues* the message on its database session. After that session
 COMMITS, the message is built and sent on a background thread, so a WhatsApp problem can
@@ -53,9 +56,7 @@ NOT_ON_WHATSAPP = "The customer's number could not receive the WhatsApp message"
 PROVIDER_CONFIG = "WhatsApp template or account settings were rejected by the provider"
 PROVIDER_DOWN = "WhatsApp provider is unavailable; try again later"
 DOCUMENT_FAILED = "The PDF could not be prepared"
-# The approved bill template says "your payment of ₹{{2}} ... has been received", so a bill
-# only goes out once something has been paid; the first payment's receipt covers the rest.
-BILL_UNPAID = "Nothing paid yet: the bill message confirms a payment, so the receipt will be sent when the customer pays"
+NO_INVOICE = "Delivered, but the order has no invoice yet: it is sent when the invoice is generated"
 
 _PAYMENT_MODES = {
     "cash": "Cash", "upi": "UPI", "card": "Card", "bank_transfer": "Bank Transfer",
@@ -68,6 +69,7 @@ _PAYMENT_MODES = {
 BODY_VALUES = (
     "customer_name", "store_name", "order_number", "order_date", "payment_date",
     "amount", "order_total", "paid_amount", "balance_due", "receipt_number",
+    "invoice_number", "invoice_date", "invoice_amount", "delivery_date",
 )
 
 _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="whatsapp")
@@ -109,11 +111,12 @@ def _queue(db: Session) -> list:
     return db.info.setdefault(_QUEUE_KEY, [])
 
 
-def queue_bill(db: Session, order, requested_by: str | None = None) -> None:  # noqa: ANN001
-    """Send this order's bill once the current transaction commits."""
+def queue_invoice(db: Session, order, invoice_id: str | None = None) -> None:  # noqa: ANN001
+    """Once the current transaction commits, send the order's invoice(s): the one given, or
+    every invoice of the order. Nothing is sent unless something has been delivered by then."""
     if not settings.whatsapp_enabled or order is None:
         return
-    _queue(db).append(("bill", order.organization_id, order.id, None, requested_by))
+    _queue(db).append(("invoice", order.organization_id, order.id, invoice_id, None))
 
 
 def queue_receipt(db: Session, payment) -> None:  # noqa: ANN001
@@ -131,11 +134,12 @@ def _dispatch_after_commit(session: Session) -> None:
     jobs = session.info.pop(_QUEUE_KEY, None)
     if not jobs:
         return
-    # An order whose bill goes out in this same commit: its bill already shows the payment.
-    billed = {order_id for kind, _, order_id, _, _ in jobs if kind == "bill"}
+    # "Every invoice of the order" already covers a single invoice of the same order queued
+    # in this commit: one job, so two workers never send the same invoice at once.
+    whole_order = {order_id for kind, _, order_id, ref, _ in jobs if kind == "invoice" and ref is None}
     seen: set = set()
     for kind, org_id, order_id, payment_id, requested_by in jobs:
-        if kind == "receipt" and order_id in billed:
+        if kind == "invoice" and payment_id is not None and order_id in whole_order:
             continue
         key = (kind, order_id, payment_id)
         if key in seen:
@@ -161,9 +165,66 @@ def _auto_send(kind: str, org_id: str, order_id: str, payment_id: str | None, re
         with SessionLocal() as db:
             if unavailable_reason(db, org_id):
                 return
+            if kind == "invoice":
+                invoice_ids = _invoices_to_send(db, org_id, order_id, payment_id)
+                if invoice_ids is None:
+                    _note_no_invoice(db, org_id, order_id)
+                for invoice_id in invoice_ids or []:
+                    send(db, "invoice", org_id, order_id, invoice_id, trigger="auto")
+                return
             send(db, kind, org_id, order_id, payment_id, trigger="auto", requested_by=requested_by)
     except Exception:  # noqa: BLE001 -- a background send must never raise into the pool
         logger.exception("WhatsApp %s for order %s failed unexpectedly", kind, order_id)
+
+
+def _sendable_invoices(db: Session, org_id: str, order_id: str) -> list:
+    """The order's invoices that can go to the customer: not credit notes, not returned."""
+    from app.models import Invoice
+    return (db.query(Invoice)
+            .filter(Invoice.order_id == order_id, Invoice.organization_id == org_id,
+                    Invoice.is_credit_note.is_(False), Invoice.status.notin_(("returned", "void", "cancelled")))
+            .order_by(Invoice.created_at, Invoice.id).all())
+
+
+def _invoices_to_send(db: Session, org_id: str, order_id: str, invoice_id: str | None) -> list[str] | None:
+    """Automatic invoice sends: only once something has been delivered (part or full), as the
+    order stands after the commit. None = delivered but no invoice to send yet."""
+    from app.models import SalesOrder
+    order = db.get(SalesOrder, order_id)
+    if order is None or order.organization_id != org_id or not _has_deliveries(order):
+        return []
+    ids = [inv.id for inv in _sendable_invoices(db, org_id, order_id)]
+    if invoice_id:
+        return [invoice_id] if invoice_id in ids else []
+    return ids or None
+
+
+def _has_deliveries(order) -> bool:  # noqa: ANN001
+    if order.fulfilment_status in ("delivered", "partially_delivered"):
+        return True
+    return any((item.delivered_quantity or 0) > 0 for item in order.items)
+
+
+def _note_no_invoice(db: Session, org_id: str, order_id: str) -> None:
+    """Delivered with no invoice: one "skipped" row (once per order) so the screen can say why."""
+    from app.models import SalesOrder, WhatsAppMessage
+    exists = db.query(WhatsAppMessage.id).filter(
+        WhatsAppMessage.order_id == order_id, WhatsAppMessage.kind == "invoice",
+        WhatsAppMessage.trigger == "auto", WhatsAppMessage.payment_id.is_(None)).first()
+    if exists is not None:
+        return
+    order = db.get(SalesOrder, order_id)
+    db.add(WhatsAppMessage(
+        organization_id=org_id, order_id=order_id, payment_id=None, customer_id=order.customer_id,
+        kind="invoice", trigger="auto", template=settings.msg91_wa_invoice_template.strip(),
+        to_phone=_customer_phone(order.customer), status="skipped", error=NO_INVOICE,
+    ))
+    db.commit()
+
+
+def latest_invoice(db: Session, org_id: str, order_id: str):  # noqa: ANN201
+    found = _sendable_invoices(db, org_id, order_id)
+    return found[-1] if found else None
 
 
 # ------------------------------------------------------------------ sending
@@ -173,9 +234,10 @@ def send(db: Session, kind: str, org_id: str, order_id: str, payment_id: str | N
          trigger: str = "manual", requested_by: str | None = None):  # noqa: ANN201
     """Build the PDF and send it. Returns the WhatsAppMessage row (committed).
 
-    An automatic send is done at most once per bill / per payment; a manual send (re-send
+    kind "receipt": payment_id is the payment. kind "invoice": payment_id is the invoice.
+    An automatic send is done at most once per payment / per invoice; a manual send (re-send
     from the order screen) always makes a new attempt."""
-    from app.models import CustomerPayment, SalesOrder, WhatsAppMessage
+    from app.models import CustomerPayment, Invoice, SalesOrder, WhatsAppMessage
 
     if trigger == "auto":
         existing = db.query(WhatsAppMessage).filter(
@@ -190,11 +252,19 @@ def send(db: Session, kind: str, org_id: str, order_id: str, payment_id: str | N
     order = db.get(SalesOrder, order_id)
     if order is None or order.organization_id != org_id:
         return None
-    payment = db.get(CustomerPayment, payment_id) if payment_id else None
-    if kind == "receipt" and (payment is None or payment.order_id != order.id):
+    payment = invoice = None
+    if kind == "receipt":
+        payment = db.get(CustomerPayment, payment_id) if payment_id else None
+        if payment is None or payment.order_id != order.id:
+            return None
+    elif kind == "invoice":
+        invoice = db.get(Invoice, payment_id) if payment_id else None
+        if invoice is None or invoice.order_id != order.id or invoice.organization_id != org_id:
+            return None
+    else:
         return None
 
-    template = settings.msg91_wa_bill_template if kind == "bill" else settings.msg91_wa_receipt_template
+    template = settings.msg91_wa_invoice_template if kind == "invoice" else settings.msg91_wa_receipt_template
     customer = order.customer
     phone = _customer_phone(customer)
     message = WhatsAppMessage(
@@ -207,13 +277,14 @@ def send(db: Session, kind: str, org_id: str, order_id: str, payment_id: str | N
 
     if phone is None:
         return _finish(db, message, "skipped", NO_PHONE)
-    if kind == "bill" and _paid(db, order) <= 0:
-        return _finish(db, message, "skipped", BILL_UNPAID)
 
     try:
-        doc, values, filename = (build_bill(db, order) if kind == "bill" else build_receipt(db, order, payment))
-        from app.core import whatsapp_pdf
-        content = whatsapp_pdf.render(doc)
+        if kind == "invoice":
+            content, values, filename = build_invoice(db, order, invoice)
+        else:
+            doc, values, filename = build_receipt(db, order, payment)
+            from app.core import whatsapp_pdf
+            content = whatsapp_pdf.render(doc)
         file_url, link = _store_document(db, org_id, content, filename)
     except Exception as exc:  # noqa: BLE001
         db.rollback()
@@ -222,7 +293,7 @@ def send(db: Session, kind: str, org_id: str, order_id: str, payment_id: str | N
     message.document_url = file_url
     message.document_name = filename
 
-    body_vars = settings.msg91_wa_bill_body_vars if kind == "bill" else settings.msg91_wa_receipt_body_vars
+    body_vars = settings.msg91_wa_invoice_body_vars if kind == "invoice" else settings.msg91_wa_receipt_body_vars
     ok, request_id, error = _post_template(template, phone, link, filename, _body_values(body_vars, values))
     message.provider_request_id = request_id
     if ok:
@@ -430,37 +501,26 @@ def _common(db: Session, order) -> dict:  # noqa: ANN001
     }
 
 
-def build_bill(db: Session, order) -> tuple[dict, dict, str]:  # noqa: ANN001
-    """(PDF doc, template values, file name) for the order's bill, as of now."""
-    from app.models import CustomerPayment
-    total = round(float(order.total or 0), 2)
-    paid = _paid(db, order)
-    summary, balance, settled = _summary(total, paid)
-    payments = (db.query(CustomerPayment).filter(CustomerPayment.order_id == order.id)
-                .order_by(CustomerPayment.created_at).all())
-    method = " + ".join(dict.fromkeys(_mode_label(p) for p in payments)) if payments else "Not paid yet"
+def build_invoice(db: Session, order, invoice) -> tuple[bytes, dict, str]:  # noqa: ANN001
+    """(PDF bytes, template values, file name) for one of the order's invoices -- the same
+    PDF as GET /invoices/{id}/pdf (detailed, the firm's own invoice settings)."""
+    from app.models import Organization
+    from app.routers.invoices import invoice_pdf_bytes
+
+    org = db.get(Organization, order.organization_id)
+    content = invoice_pdf_bytes(db, org, invoice)
     values = _common(db, order)
-    values.update(amount=_amount_text(total), paid_amount=_amount_text(paid), balance_due=_amount_text(balance),
-                  payment_date=values["order_date"])
-    doc = {
-        "title": "Bill",
-        "store_name": values["store_name"],
-        "headline": "Payment Received!" if settled else "Order Confirmed!",
-        "headline_amount": paid if settled else total,
-        "headline_caption": "Amount Paid" if settled else "Bill Amount",
-        "info_rows": [
-            ("doc", "Bill / Order No", order.order_number),
-            ("person", "Customer", values["customer_name"]),
-            ("calendar", "Date & Time", _when(db, order.organization_id, order.order_date or order.created_at)),
-            ("wallet", "Payment Method", method),
-        ],
-        "items": _items(db, order),
-        "totals": _totals(order),
-        "total": total,
-        "payment_summary": summary,
-        "keep_note": "Please keep this bill for your records.",
-    }
-    return doc, values, f"Bill-{order.order_number}.pdf"
+    values.update(
+        invoice_number=invoice.invoice_number,
+        invoice_date=_local(db, order.organization_id, invoice.invoice_date).strftime("%d %b %Y"),
+        invoice_amount=_amount_text(invoice.total),
+        amount=_amount_text(invoice.total),
+        paid_amount=_amount_text(_paid(db, order)),
+        balance_due=_amount_text(max(float(order.total or 0) - _paid(db, order), 0.0)),
+        delivery_date=_local(db, order.organization_id, None).strftime("%d %b %Y"),
+    )
+    safe = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in invoice.invoice_number)
+    return content, values, f"Invoice-{safe}.pdf"
 
 
 def build_receipt(db: Session, order, payment) -> tuple[dict, dict, str]:  # noqa: ANN001
@@ -502,6 +562,6 @@ def require_available(db: Session, org_id: str) -> None:
 
 
 __all__ = [
-    "BODY_VALUES", "build_bill", "build_receipt", "log_available",
-    "queue_bill", "queue_receipt", "require_available", "send", "unavailable_reason",
+    "BODY_VALUES", "build_invoice", "build_receipt", "latest_invoice", "log_available",
+    "queue_invoice", "queue_receipt", "require_available", "send", "unavailable_reason",
 ]
