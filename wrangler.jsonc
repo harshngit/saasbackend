@@ -5,23 +5,49 @@
   "main": "worker/src/index.js",
   "compatibility_date": "2026-09-01",
   "keep_vars": true,
-  "observability": { "enabled": true },
-  "vars": { "ENABLE_DOCS": "true" },
-  "triggers": { "crons": ["*/20 3-14 * * 1-6"] },
+
+  "observability": {
+    "enabled": true
+  },
+
+  "vars": {
+    "ENABLE_DOCS": "true",
+    "BUILD_TAG": "edc5de5",
+    "MSG91_WA_NAMESPACE": "c7ddacff_b771_4f4f_9cb3_a8bc648642f1",
+    "MSG91_WA_RECEIPT_BODY_VARS": "customer_name,amount,order_number,payment_date,store_name",
+    "MSG91_WA_INVOICE_TEMPLATE": "order_invoice_pdf",
+    "MSG91_WA_INVOICE_BODY_VARS": "customer_name,order_number,store_name,invoice_number"
+  },
+
+  "triggers": {
+    "crons": [
+      "*/20 3-14 * * 1-6"
+    ]
+  },
+
   "containers": [
     {
       "class_name": "CrmSaasBackend",
       "image": "./Dockerfile",
       "instance_type": "standard-1",
       "max_instances": 1,
-      "constraints": { "regions": ["APAC"] }
+      "constraints": {
+        "regions": [
+          "APAC"
+        ]
+      }
     }
   ],
+
   "durable_objects": {
     "bindings": [
-      { "name": "CRM_BACKEND", "class_name": "CrmSaasBackend" }
+      {
+        "name": "CRM_BACKEND",
+        "class_name": "CrmSaasBackend"
+      }
     ]
   },
+
   "exports": {
     "CrmSaasBackend": {
       "type": "durable-object",
