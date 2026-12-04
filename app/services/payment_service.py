@@ -52,6 +52,70 @@ def apply_to_invoice(invoice: Invoice, amount: float) -> None:
         invoice.invoice_status = "Issued"
 
 
+# An invoice in one of these states (or a credit note) never takes a normal payment.
+UNPAYABLE_INVOICE_STATUSES = ("void", "cancelled", "returned")
+
+
+def is_payable(invoice: Invoice) -> bool:
+    """A normal invoice a payment can settle: not a credit note, not void / cancelled / returned."""
+    return not invoice.is_credit_note and (invoice.status or "") not in UNPAYABLE_INVOICE_STATUSES
+
+
+def order_invoices(db: Session, org_id: str, order_id: str) -> list[Invoice]:
+    """The order's payable invoices, oldest first (invoice date, then created, then id) -- the
+    order a payment against the order settles them in. Never another order's invoices."""
+    return (
+        db.query(Invoice)
+        .filter(
+            Invoice.organization_id == org_id,
+            Invoice.order_id == order_id,
+            Invoice.is_credit_note.is_(False),
+            Invoice.status.notin_(UNPAYABLE_INVOICE_STATUSES),
+        )
+        .order_by(Invoice.invoice_date.asc(), Invoice.created_at.asc(), Invoice.id.asc())
+        .all()
+    )
+
+
+def order_totals(invoices) -> tuple[float, float, str]:  # noqa: ANN001
+    """(paid, remaining, status) of an order across its payable invoices -- the figures Order
+    Detail shows, so they always add up to what the invoices themselves say."""
+    rows = [i for i in invoices if is_payable(i)]
+    total = round(sum(float(i.total or 0) for i in rows), 2)
+    paid = round(sum(float(i.amount_paid or 0) for i in rows), 2)
+    remaining = round(sum(max(outstanding(i), 0.0) for i in rows), 2)
+    if paid <= 0:
+        st = "unpaid"
+    elif paid + 0.01 >= total:
+        st = "paid"
+    else:
+        st = "partial"
+    return paid, remaining, st
+
+
+def split_over(invoices: list[Invoice], amount: float) -> list[tuple[Invoice, float]]:
+    """Spread `amount` over `invoices` in the given order, each up to what it still owes.
+    Whatever is left over is not allocated (it stays on the customer's account)."""
+    out: list[tuple[Invoice, float]] = []
+    remaining = round(amount, 2)
+    for inv in invoices:
+        if remaining <= 0:
+            break
+        due = outstanding(inv)
+        if due <= 0:
+            continue
+        part = round(min(remaining, due), 2)
+        out.append((inv, part))
+        remaining = round(remaining - part, 2)
+    return out
+
+
+def order_open_due(db: Session, org_id: str, order_id: str) -> tuple[bool, float]:
+    """(has payable invoices, what they still owe in all) for an order."""
+    invoices = order_invoices(db, org_id, order_id)
+    return bool(invoices), round(sum(max(outstanding(i), 0.0) for i in invoices), 2)
+
+
 def lock_for_payment(db: Session, customer_id: str | None, invoice_ids) -> None:  # noqa: ANN001
     """Row-lock the customer, then the invoices a payment moves (id order, so concurrent
     payments always lock in the same order), and re-read them under the lock.
@@ -123,10 +187,14 @@ def record(
         (getattr(a, "invoice_id", None) if hasattr(a, "invoice_id") else (a.get("invoice_id") if isinstance(a, dict) else None))
         for a in (allocations or [])
     ]
+    # A payment for an order with no invoice / allocation named pays that order's own invoices
+    # (see below): lock them too, before their figures are read.
+    by_order = bool(order_id) and invoice is None and not allocations
+    order_invoice_ids = [i.id for i in order_invoices(db, org_id, order_id)] if by_order else []
     lock_for_payment(
         db,
         customer.id if customer is not None else None,
-        [invoice.id if invoice is not None else None, *alloc_invoice_ids],
+        [invoice.id if invoice is not None else None, *alloc_invoice_ids, *order_invoice_ids],
     )
 
     if splits is not None:
@@ -165,6 +233,8 @@ def record(
                 raise ValueError(f"Invoice {target_inv.invoice_number} does not belong to customer {customer.name}")
             if target_inv.is_credit_note:
                 raise ValueError(f"Credit note {target_inv.invoice_number} is not payable")
+            if not is_payable(target_inv):
+                raise ValueError(f"Invoice {target_inv.invoice_number} is {target_inv.status} and cannot take a payment")
 
             due = outstanding(target_inv)
             if due <= 0:
@@ -180,9 +250,26 @@ def record(
         if round(alloc_sum, 2) > round(amount + 0.01, 2):
             raise ValueError(f"Sum of allocations ({alloc_sum:.2f}) exceeds total payment amount ({amount:.2f})")
 
+    # Order-linked payment (order_id, no invoice, no allocations): it settles THAT order's
+    # invoices, oldest first -- never another order's. More than they still owe stays on the
+    # customer's account as an advance. An order with no invoice yet: an advance linked to it.
+    if by_order:
+        linked = db.get(SalesOrder, order_id)
+        if linked is None or linked.organization_id != org_id:
+            raise ValueError("Order not found in this firm")
+        if customer is not None and linked.customer_id and linked.customer_id != customer.id:
+            raise ValueError(f"Order {linked.order_number} does not belong to customer {customer.name}")
+        auto = split_over(order_invoices(db, org_id, order_id), amount)
+        if len(auto) == 1 and auto[0][1] + 0.001 >= round(amount, 2):
+            invoice = auto[0][0]  # the whole payment settles one invoice: the plain invoice link
+        else:
+            resolved_allocations = auto
+
     if invoice is not None:
         if invoice.is_credit_note:
             raise ValueError("A credit note is not payable")
+        if not is_payable(invoice):
+            raise ValueError(f"Invoice {invoice.invoice_number} is {invoice.status} and cannot take a payment")
         due = outstanding(invoice)
         if due <= 0:
             raise ValueError(

@@ -2063,8 +2063,8 @@ def record_general_customer_collection(
                 )
             if invoice.is_credit_note:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Credit note {invoice.invoice_number} cannot receive payment allocations")
-            if invoice.status == "cancelled":
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Cancelled invoice {invoice.invoice_number} cannot receive payment allocations")
+            if not payment_service.is_payable(invoice):
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invoice {invoice.invoice_number} is {invoice.status} and cannot receive payment allocations")
 
             inv_due = payment_service.outstanding(invoice)
             if inv_due <= 0:
@@ -2083,30 +2083,46 @@ def record_general_customer_collection(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Sum of allocations ({alloc_sum:.2f}) exceeds collection amount ({payload.amount:.2f})",
             )
+    elif sales_order_id:
+        # Collected against an order: it pays THAT order's invoices only, and is allocated when
+        # it is approved (payment_service.record, on the figures of that moment). Never the
+        # customer's oldest open invoice of another order. More than the order still owes
+        # (less what is already collected against it and awaiting approval) is refused.
+        has_invoices, order_due = payment_service.order_open_due(db, org_id, sales_order_id)
+        if has_invoices:
+            awaiting = round(float(
+                db.query(func.coalesce(func.sum(DeliveryCollection.amount), 0.0))
+                .filter(
+                    DeliveryCollection.organization_id == org_id,
+                    DeliveryCollection.sales_order_id == sales_order_id,
+                    DeliveryCollection.reconciliation_status == "recorded",
+                )
+                .scalar() or 0.0
+            ), 2)
+            order_left = round(max(order_due - awaiting, 0.0), 2)
+            if round(payload.amount, 2) > round(order_left + 0.01, 2):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Collection amount ({payload.amount:.2f}) exceeds what this order still owes "
+                        f"({order_left:.2f})"
+                    ),
+                )
     else:
-        # Automatic FIFO allocation across open customer invoices
+        # General customer collection (no order, no allocation): oldest open invoice first.
         open_invoices = (
             db.query(Invoice)
             .filter(
                 Invoice.organization_id == org_id,
                 Invoice.customer_id == customer.id,
-                Invoice.status != "cancelled",
                 Invoice.is_credit_note.is_(False),
+                Invoice.status.notin_(payment_service.UNPAYABLE_INVOICE_STATUSES),
                 Invoice.status != "paid",
             )
-            .order_by(Invoice.invoice_date.asc(), Invoice.created_at.asc())
+            .order_by(Invoice.invoice_date.asc(), Invoice.created_at.asc(), Invoice.id.asc())
             .all()
         )
-        remaining = round(payload.amount, 2)
-        for inv in open_invoices:
-            inv_due = round(payment_service.outstanding(inv), 2)
-            if inv_due <= 0:
-                continue
-            alloc_amt = min(remaining, inv_due)
-            allocations_to_create.append((inv, alloc_amt))
-            remaining = round(remaining - alloc_amt, 2)
-            if remaining <= 0:
-                break
+        allocations_to_create.extend(payment_service.split_over(open_invoices, payload.amount))
 
     mode = payload.payment_mode or payload.payment_method or "cash"
 
@@ -2184,30 +2200,14 @@ def reconcile_delivery_collection(
             for a in coll.allocations
         ] if coll.allocations else None
 
-        invoice = None
-        if not alloc_list and coll.sales_order_id:
-            invoice = (
-                db.query(Invoice)
-                .filter(
-                    Invoice.order_id == coll.sales_order_id,
-                    Invoice.organization_id == org_id,
-                )
-                .first()
-            )
-
-        # Lock + re-read the customer and the candidate invoices (same order as record()) so
-        # the choice below is made on committed figures, not on a copy read before the lock.
-        payment_service.lock_for_payment(
-            db, customer.id if customer is not None else None,
-            [invoice.id if invoice is not None else None] + [a["invoice_id"] for a in (alloc_list or [])],
-        )
+        # No stored allocation: record() pays the collection's order's own invoices (oldest
+        # first; the rest stays on the customer's account), or it is a plain advance. It takes
+        # the customer / invoice locks itself, before it reads any figure.
         try:
-            inv_to_use = invoice if (invoice and payment_service.outstanding(invoice) >= coll.amount) else None
             payment = payment_service.record(
                 db,
                 org_id,
                 customer=customer,
-                invoice=inv_to_use,
                 amount=coll.amount,
                 payment_mode=coll.payment_mode,
                 reference=coll.reference,
@@ -2324,20 +2324,10 @@ def record_delivery_collection(
     if delivery.sales_order_id:
         so = db.get(SalesOrder, delivery.sales_order_id)
         if so:
-            inv = (
-                db.query(Invoice)
-                .filter(
-                    Invoice.order_id == so.id,
-                    Invoice.organization_id == org_id,
-                    Invoice.is_credit_note.is_(False),
-                )
-                .order_by(Invoice.created_at.desc())
-                .first()
-            )
-            if inv:
-                remaining = payment_service.outstanding(inv)
-            else:
-                remaining = round(float(so.total or 0.0), 2)
+            # What the order still owes across ALL its payable invoices (partial deliveries
+            # can give it several); the collection is allocated to them on approval.
+            inv, order_due = payment_service.order_open_due(db, org_id, so.id)
+            remaining = order_due if inv else round(float(so.total or 0.0), 2)
 
             unreconciled = (
                 db.query(func.sum(DeliveryCollection.amount))

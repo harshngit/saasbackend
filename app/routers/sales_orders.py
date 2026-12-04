@@ -297,15 +297,13 @@ def _order_out(db: Session, order: SalesOrder, warnings: list[str] | None = None
     out.previous_balance = prev_bal
     out.current_order_amount = round(float(order.total or 0.0), 2)
 
-    inv = None
-    if out.invoice_id:
-        inv = db.get(Invoice, out.invoice_id)
-
-    if inv:
-        # Invoice has no `paid_amount`/`balance_due` attributes -- the real
-        # columns/helper are `amount_paid` and payment_service.outstanding().
-        out.paid_amount = round(float(inv.amount_paid or 0.0), 2)
-        out.remaining_balance = payment_service.outstanding(inv)
+    # Paid / remaining across ALL the order's payable invoices (partial deliveries can give an
+    # order several), so Order Detail always adds up to what its invoices say.
+    order_invs = [i for i in order.invoices
+                  if i.organization_id == order.organization_id and payment_service.is_payable(i)]
+    inv_status = None
+    if order_invs:
+        out.paid_amount, out.remaining_balance, inv_status = payment_service.order_totals(order_invs)
     else:
         out.paid_amount = 0.0
         out.remaining_balance = out.current_order_amount
@@ -357,8 +355,8 @@ def _order_out(db: Session, order: SalesOrder, warnings: list[str] | None = None
     out.unreconciled_collection_amount = unreconciled_amount
     out.unreconciled_collection_count = unreconciled_count
 
-    if inv:
-        st = payment_service.payment_status(inv)
+    if inv_status:
+        st = inv_status
         if st in ("unpaid", "pending"):
             out.payment_status = "pending_reconciliation" if unreconciled_amount > 0 else "pending"
         elif st == "partial":
@@ -1664,9 +1662,8 @@ def record_order_payment(
     db.refresh(invoice)
 
     order_total = round(float(order.total or 0.0), 2)
-    paid_amount = round(float(invoice.amount_paid or 0.0), 2)
-    remaining_amount = payment_service.outstanding(invoice)
-    pay_status = payment_service.payment_status(invoice)
+    paid_amount, remaining_amount, pay_status = payment_service.order_totals(
+        payment_service.order_invoices(db, org_id, order.id))
 
     return OrderPaymentSummary(
         order_id=order.id,
