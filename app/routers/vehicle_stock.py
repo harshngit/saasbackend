@@ -63,6 +63,18 @@ VEHICLE_LOADING_SORTABLE_FIELDS = {
 }
 
 
+def _refuse_untracked(product: Product) -> None:
+    """Vehicle stock is warehouse stock on a van: a Track Inventory OFF product has none,
+    so it cannot be loaded, extra-loaded or have its load edited by hand. (It still goes
+    out on deliveries: loading a delivery skips its stock.)"""
+    if not product.inventory_tracking:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{product.name} has Track Inventory off, so it is not loaded as vehicle stock. "
+                   "Deliver it through a delivery instead.",
+        )
+
+
 def _org_id(user: User) -> str:
     if not user.organization_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No organization on this account")
@@ -251,6 +263,7 @@ def load_vehicle(
         product = db.get(Product, it.product_id)
         if product is None or product.organization_id != org_id:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="An item's product is not in your firm")
+        _refuse_untracked(product)
         
         variant = None
         if it.variant_id:
@@ -349,6 +362,7 @@ def add_extra_load(
         product = db.get(Product, it.product_id)
         if product is None or product.organization_id != org_id:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="An item's product is not in your firm")
+        _refuse_untracked(product)
         
         variant = None
         if it.variant_id:
@@ -488,6 +502,7 @@ def edit_load(
         product = db.get(Product, it.product_id)
         if product is None or product.organization_id != org_id:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="An item's product is not in your firm")
+        _refuse_untracked(product)
         variant = None
         if it.variant_id:
             variant = db.get(ProductVariant, it.variant_id)

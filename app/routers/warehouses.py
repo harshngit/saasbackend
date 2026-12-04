@@ -393,7 +393,8 @@ def adjust_stock(
     # Lock the stock row before reading it: two reductions at once must not both pass
     # the checks below against the same starting figure.
     stock_service.lock_stock_items(
-        db, org_id, warehouse.id, [{"product_id": payload.product_id, "variant_id": payload.variant_id}]
+        db, org_id, warehouse.id, [{"product_id": payload.product_id, "variant_id": payload.variant_id}],
+        include_untracked=True,
     )
     current = stock_service.on_hand(db, warehouse.id, payload.product_id, payload.variant_id)
     held = stock_service.reserved(db, warehouse.id, payload.product_id, payload.variant_id)
@@ -419,7 +420,7 @@ def adjust_stock(
             payload.quantity, payload.movement_type,
             note=payload.note or f"Manual {payload.movement_type}", created_by=user.id,
             batch=payload.batch.model_dump() if payload.batch is not None else None,
-            serial_numbers=payload.serial_numbers,
+            serial_numbers=payload.serial_numbers, respect_tracking=False,
         )
     except TrackingError as exc:
         db.rollback()

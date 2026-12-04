@@ -179,7 +179,11 @@ def check_return_stock(db: Session, org_id: str, warehouse_id: str, items: list)
         entry[0] += int(it.quantity or 0)
     wh = db.get(_Warehouse, warehouse_id)
     wh_name = wh.name if wh is not None else warehouse_id
+    # Track Inventory OFF products have no stock to check (and the return moves none).
+    untracked = stock_service.untracked_product_ids(db, [pid for pid, _ in wanted])
     for (pid, vid), (qty, name) in wanted.items():
+        if pid in untracked:
+            continue
         avail = max(int(stock_service.available(db, warehouse_id, pid, vid)), 0)
         if qty > avail:
             raise HTTPException(

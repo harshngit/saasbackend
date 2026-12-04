@@ -952,6 +952,24 @@ def load(
         if not item.product_id:
             continue
 
+        if not mover.tracks(item.product_id):
+            # Track Inventory OFF: no stock check, no warehouse movement and nothing put
+            # on the vehicle run. The line still counts as loaded so the delivery can go
+            # out and be confirmed (partially or in full) like any other. A hold left
+            # from before tracking was switched off is used up rather than left open.
+            if delivery.sales_order_id:
+                _consume_holds(holds_by_item.get(item.order_item_id, []), quantity)
+            item.loaded_quantity = round((item.loaded_quantity or 0) + quantity, 3)
+            results.append(
+                {
+                    "delivery_item_id": item.id,
+                    "loaded_quantity": item.loaded_quantity,
+                    "warehouse_on_hand_after": 0.0,
+                    "vehicle_stock_after": 0.0,
+                }
+            )
+            continue
+
         on_hand = mover.on_hand(item.product_id, item.variant_id)
         if quantity > on_hand + 0.001:
             raise HTTPException(
@@ -1272,7 +1290,11 @@ def confirm(
 
 def _apply_confirm_lines(db: Session, delivery: Delivery, by_id: dict, lines: list[dict], loading) -> None:  # noqa: ANN001
     """The per-line part of confirm(), unchanged: validate each line against what is still
-    on the vehicle, then move delivery line, vehicle run line and order line together."""
+    on the vehicle, then move delivery line, vehicle run line and order line together.
+    A Track Inventory OFF product never touches the vehicle run's figures."""
+    untracked = stock_service.untracked_product_ids(
+        db, [by_id[ln["delivery_item_id"]].product_id for ln in lines if ln.get("delivery_item_id") in by_id]
+    )
     for line in lines:
         item = by_id.get(line["delivery_item_id"])
         if item is None:
@@ -1292,7 +1314,7 @@ def _apply_confirm_lines(db: Session, delivery: Delivery, by_id: dict, lines: li
             continue
         item.delivered_quantity = round((item.delivered_quantity or 0) + quantity, 3)
         # Vehicle stock falls by what was handed over.
-        if loading is not None:
+        if loading is not None and item.product_id not in untracked:
             match = next(
                 (
                     x for x in loading.items
