@@ -408,6 +408,29 @@ def notify_quotation_status_changed(db: Session, quotation, previous_status: str
 # ------------------------------------------------------------------ expenses
 
 
+def notify_expense_submitted(db: Session, expense, submitter: User | None) -> list[Notification]:  # noqa: ANN001
+    """A new expense awaiting approval goes to the people who can approve it: the org admins
+    and active staff whose role grants expenses:approve -- never the submitter, never another
+    firm, never an inactive user. Only those who can open THIS expense through its detail
+    route (expenses:view and their data scope, as GET /expenses/{id} checks), so the link never
+    answers 403/404. Once per expense and recipient (a user who qualifies both ways gets one)."""
+    org_id = expense.organization_id
+    approvers = [
+        u for u in org_admins(db, org_id) + staff_with_permission(db, org_id, "expenses", "approve")
+        if _can_view(db, u, "expenses", expense, "submitted_by", team_attributes=())
+    ]
+    who = submitter.name if submitter is not None and submitter.name else "An employee"
+    label = expense.expense_number or expense.category
+    return notify_users(
+        db, approvers, "New expense submitted",
+        f"{who} submitted an expense request. {label} · {expense.category}: {_money(expense.amount)}",
+        link=f"/expenses/{expense.id}", organization_id=org_id,
+        data=nt.build_data(nt.EXPENSE_CREATED, expense_id=expense.id),
+        exclude_user_ids=[submitter.id if submitter is not None else None], actor_id=submitter.id if submitter else None,
+        dedupe_key=f"expense:{expense.id}:submitted",
+    )
+
+
 def notify_expense_status_changed(db: Session, expense, actor_id: str | None = None) -> list[Notification]:
     """After approve / reject / reimburse: the submitter is told (unless they did it
     themselves), and an approved, not yet reimbursed expense goes to the people who can

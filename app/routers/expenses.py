@@ -267,14 +267,7 @@ def _notify_expense_created(expense_id: str, actor_id: str, creator_is_admin: bo
         if creator_is_admin:
             notification_service.notify_expense_status_changed(db, expense, actor_id=actor_id)
         else:
-            submitter = db.get(User, actor_id)
-            who = submitter.name if submitter is not None and submitter.name else "An employee"
-            notification_service.notify_org_admins(
-                db, expense.organization_id, "New expense submitted",
-                f"{who} submitted an expense request. {expense.category}: Rs {expense.amount:,.2f}",
-                type="expense", link=expense.id,
-                data=nt.build_data(nt.EXPENSE_CREATED, expense_id=expense.id),
-                exclude_user_id=actor_id, dedupe_key=f"expense:{expense.id}:submitted")
+            notification_service.notify_expense_submitted(db, expense, db.get(User, actor_id))
         db.commit()
     except Exception:  # noqa: BLE001 -- the expense is saved; a notification failure must not surface
         db.rollback()
