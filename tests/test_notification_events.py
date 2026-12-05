@@ -580,7 +580,7 @@ def test_expense_lifecycle_notifications(db):
     f, other = _firm(db), _firm(db)
     expense_id = _submit_expense(f)
     assert {n.user_id for n in _all_for_org(db, f.id) if n.data["event"] == nt.EXPENSE_CREATED} == {
-        f.admin.id, f.admin2.id}
+        f.admin.id, f.admin2.id, f.accountant.id}
 
     admin = _client(f.admin)
     assert admin.post(f"/expenses/{expense_id}/approve", json={}).status_code == 200
@@ -997,23 +997,82 @@ def test_leave_notification_rolls_back_with_the_leave(db, monkeypatch):
     assert db.query(Leave).filter(Leave.organization_id == f.id).count() == 0
 
 
-def test_expense_request_notifies_admins_with_employee_name(db):
+def test_expense_request_notifies_admins_and_approvers_once(db):
     f, other = _firm(db), _firm(db)
-    before = {u.id: _unread(u) for u in (f.admin, f.accountant, f.partner, other.admin)}
+    before = {u.id: _unread(u) for u in (f.admin, f.accountant, f.partner, f.sales, f.sales2, other.admin)}
     expense_id = _submit_expense(f)
     rows = [n for n in _all_for_org(db, f.id) if n.data["event"] == nt.EXPENSE_CREATED]
-    assert sorted(n.user_id for n in rows) == sorted([f.admin.id, f.admin2.id])   # once each
+    # Admins + the Accountant (expenses:approve), one each; never the submitter.
+    assert sorted(n.user_id for n in rows) == sorted([f.admin.id, f.admin2.id, f.accountant.id])
     n = rows[0]
+    number = db.get(Expense, expense_id).expense_number
     assert n.title == "New expense submitted" and n.type == "expense" and n.organization_id == f.id
-    assert n.body == "Rahul Sales submitted an expense request. Travel: Rs 1,200.00"
-    assert n.data == {"event": "expense_created", "expense_id": expense_id} and n.is_read is False
+    assert n.body == f"Rahul Sales submitted an expense request. {number} · Travel: ₹1,200.00"
+    assert n.data == {"event": "expense_created", "expense_id": expense_id, "actor_id": f.sales.id}
+    assert n.is_read is False and n.link == f"/expenses/{expense_id}"
     assert _unread(f.admin) == before[f.admin.id] + 1
-    for u in (f.accountant, f.partner, other.admin):
+    assert _unread(f.accountant) == before[f.accountant.id] + 1
+    for u in (f.partner, f.sales, f.sales2, other.admin):                   # non-approvers, submitter, other firm
         assert _unread(u) == before[u.id], u.name
+    assert [x for x in _all_for_org(db, other.id) if x.data and x.data.get("event") == nt.EXPENSE_CREATED] == []
     listed = _client(f.admin).get("/notifications", params={"page_size": 100}).json()["items"]
     [item] = [x for x in listed if (x.get("data") or {}).get("expense_id") == expense_id]
     assert item["entity_type"] == "expense" and item["action_url"] == f"/expenses/{expense_id}"
+    # The link opens for every recipient.
+    for u in (f.admin, f.admin2, f.accountant):
+        assert _client(u).get(f"/expenses/{expense_id}").status_code == 200, u.name
+    # Sending again for the same expense creates nothing (dedupe).
+    assert notification_service.notify_expense_submitted(db, db.get(Expense, expense_id), f.sales) == []
+    db.rollback()
     # A failed create (invalid amount) notifies nobody.
     count = len(_all_for_org(db, f.id))
     assert _client(f.sales).post("/expenses", json={"category": "Travel", "amount": -5}).status_code == 422
     assert len(_all_for_org(db, f.id)) == count
+
+
+def test_expense_request_recipient_rules(db):
+    """Admin who also holds expenses:approve: one notification. Inactive approver: none.
+    Approver whose data scope excludes the expense (own scope), or who cannot view expenses:
+    none -- their link would not open. Plain staff without approve: none."""
+    f = _firm(db)
+    approve_all = Role(organization_id=f.id, name=f"Exp Approver {uuid.uuid4().hex[:4]}", data_scope="all",
+                       permissions={"expenses": {"view": True, "approve": True}})
+    approve_own = Role(organization_id=f.id, name=f"Exp Own {uuid.uuid4().hex[:4]}", data_scope="own",
+                       permissions={"expenses": {"view": True, "approve": True}})
+    approve_blind = Role(organization_id=f.id, name=f"Exp Blind {uuid.uuid4().hex[:4]}", data_scope="all",
+                         permissions={"expenses": {"approve": True}})
+    db.add_all([approve_all, approve_own, approve_blind])
+    db.commit()
+    lead = _person(db, f.id, system_role="staff", role="sales_officer", role_id=approve_all.id, name="Lead")
+    inactive = _person(db, f.id, system_role="staff", role="sales_officer", role_id=approve_all.id, name="Gone")
+    inactive.is_active = False
+    own = _person(db, f.id, system_role="staff", role="sales_officer", role_id=approve_own.id, name="Own")
+    blind = _person(db, f.id, system_role="staff", role="sales_officer", role_id=approve_blind.id, name="Blind")
+    admin_with_role = _person(db, f.id, system_role="admin", role="admin", role_id=approve_all.id, name="Admin+")
+    db.commit()
+
+    expense_id = _submit_expense(f)
+    rows = [n for n in _all_for_org(db, f.id) if n.data["event"] == nt.EXPENSE_CREATED]
+    got = [n.user_id for n in rows]
+    assert sorted(got) == sorted([f.admin.id, f.admin2.id, f.accountant.id, lead.id, admin_with_role.id])
+    assert len(got) == len(set(got))                                         # one per user
+    for u in (inactive, own, blind, f.partner, f.sales, f.sales2):
+        assert u.id not in got, u.name
+    # The excluded scoped approver really could not open it.
+    assert _client(own).get(f"/expenses/{expense_id}").status_code == 404
+    assert _client(lead).get(f"/expenses/{expense_id}").status_code == 200
+
+
+def test_expense_saved_even_if_notifications_fail(db, monkeypatch):
+    """Notifications are written after the response, in their own session: a failure there is
+    logged and rolled back; the expense stays saved and no notification row is left."""
+    f = _firm(db)
+    from app.routers import expenses as expenses_router
+
+    def boom(*a, **k):
+        raise RuntimeError("notification insert failed")
+    monkeypatch.setattr(expenses_router.notification_service, "notify_expense_submitted", boom)
+    expense_id = _submit_expense(f)
+    db.expire_all()
+    assert db.get(Expense, expense_id) is not None
+    assert [n for n in _all_for_org(db, f.id) if n.data and n.data.get("event") == nt.EXPENSE_CREATED] == []
