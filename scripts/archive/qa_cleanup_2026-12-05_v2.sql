@@ -1,29 +1,36 @@
+-- ARCHIVED, do not run on production
 -- =====================================================================================
--- BEAS Suite -- production QA/test data cleanup (prepared 2026-12-05). PostgreSQL.
+-- BEAS Suite -- production QA/test data cleanup, v2 (prepared 2026-12-05). PostgreSQL.
 -- =====================================================================================
--- Prepared without production access. Validated on a throwaway database built from
--- the deploy branch (origin/cloudflare-container, alembic head w1a2b3c4d5e6) and filled
--- through the real API. PRODUCTION ROW COUNTS ARE NOT KNOWN: they come from Part A.
+-- v2 vs v1 (after Sushil's production Part A):
+--   * The 5-Dec order SO-10001-2026-1263, delivery DO-10001-2026-0193, invoice
+--     IN-10001-2026-0209, collection b3042c75, payment RCPT-10001-2026-1105 and both WhatsApp
+--     rows belong to customer "Sushil Jadhav" (firm Sunrise Distributors Pvt. Ltd.) -> they are
+--     NOT deleted. Removed from the explicit set, the guards and the notification selectors.
+--     Customer totals and stock are left exactly as they are.
+--   * Explicit set now: 2 expenses, 1 leave, 2 notifications (+ their own child rows).
+--   * QA-TEST-LAUNCH organizations (45 in production): unchanged from v1.
+--   * New Part E: read-only inventory of the remaining QA data inside Sunrise Distributors.
 --
--- Run order (Sushil, PlanetScale console):
---   0. Take a FRESH backup (the 5-Dec backup predates the 5-Dec retest records).
---   1. Part A  -- read-only. Review every result. Stop if anything is unexpected.
---   2. Part B  -- with dry_run := true (default). It does everything, then ROLLS BACK
---                 and shows the counts in the error text "DRY RUN OK ... {json}".
---   3. Part B  -- paste that json into `expected`, set dry_run := false, run again.
---                 Any count different from `expected` -> exception -> full ROLLBACK.
---   4. Part C  -- read-only verification.
+-- Prepared without production access; validated on a throwaway database built from the
+-- deploy branch (alembic head w1a2b3c4d5e6) and filled through the real API.
 --
--- Atomicity: Part B is ONE statement (a DO block). PostgreSQL runs a single statement
--- atomically in any client, autocommit or not, so it does not depend on whether the
--- console keeps BEGIN/COMMIT across separate executions. Do NOT split Part B up.
+-- Run order (PlanetScale console):
+--   0. Take a FRESH backup.
+--   1. Part A  -- read-only. Review every result.
+--   2. Part B  -- dry_run := true (default): does everything, ROLLS BACK, shows the counts in
+--                 the error text "DRY RUN OK ... {json}".
+--   3. Part B  -- paste that json into `expected`, set dry_run := false, run again. Any count
+--                 different from `expected` -> exception -> full ROLLBACK.
+--   4. Part C  -- read-only verification.   Part E -- read-only, for the next round.
 --
--- Scope (nothing else is touched):
---   (1) the explicit 5-Dec ids listed in Part B (and the same list in Parts A and C),
---       with their own child rows;
---   (2) organizations named 'QA-TEST-LAUNCH-%' that hold NO protected record.
--- NOT covered: older QA lists from cleanup-2026-12-05.md / BEAS Docs Part 4 -- those
--- documents were not available when this was prepared (see Part D).
+-- Atomicity: Part B is ONE statement (a DO block) -> atomic in any client, autocommit or not.
+-- Do NOT split it. If the console refuses DO blocks, run the file with psql using the
+-- PlanetScale connection string (still one statement).
+--
+-- stored_files: NOT deleted, and NOT removed by the organization delete either -- the table's
+-- organization_id has no foreign key, so nothing cascades into it. A QA org's stored_files rows
+-- stay (orphaned) after Part B; A9 lists them for the separate storage cleanup.
 -- =====================================================================================
 
 
@@ -31,130 +38,85 @@
 -- PART A -- READ-ONLY DRY RUN (SELECT only; safe to run any time)
 -- #####################################################################################
 
--- A1. Explicit 5-Dec ids: does each still exist, where does it live, what is it?
+-- A1. Explicit ids: does each still exist, where does it live, what is it?
 WITH x(kind, id) AS (VALUES
   ('expense','01573ecc-ac62-4b3b-ac59-f0dfeff345ea'), ('expense','89f4365b-c1af-45be-ae1c-37ba1c61ce84'),
   ('leave','3e6ac824-6455-46c7-b0ad-3fc0a987d488'),
-  ('order','20f5296e-dd63-456b-8320-6ea07f58686f'), ('delivery','f0e974ed-1763-422d-94ff-40ae0948211e'),
-  ('invoice','e87e3d52-70ca-4c58-9ba3-d5429f936c83'), ('collection','b3042c75-ac6f-40b1-bfa5-dfc232e69be6'),
-  ('payment','3935c631-d95e-4bd3-b93e-a54ee7c6042c'),
-  ('whatsapp','4bf0a186-ce1b-4449-abb8-155f3fe3951b'), ('whatsapp','66ede51a-0e7c-4f51-93c3-33fc7340e2e8'),
   ('notification','99d838c9-4739-489b-934d-2bb5a4ed8750'), ('notification','a707bf19-c56d-4db4-bf94-96d4281c0068'))
-SELECT x.kind, x.id, f.org_id, o.name AS organization, f.label, f.customer, f.amount,
+SELECT x.kind, x.id, f.org_id, o.name AS organization, f.label, f.detail,
        CASE WHEN f.org_id IS NULL THEN 'MISSING (already deleted or wrong id)' ELSE 'found' END AS state
 FROM x
 LEFT JOIN LATERAL (
-  SELECT e.organization_id AS org_id, e.expense_number AS label, NULL::text AS customer, e.amount::numeric AS amount FROM expenses e WHERE x.kind='expense' AND e.id=x.id
-  UNION ALL SELECT l.organization_id, l.leave_type||' '||l.start_date, NULL, NULL FROM leaves l WHERE x.kind='leave' AND l.id=x.id
-  UNION ALL SELECT s.organization_id, s.order_number, c.name, s.total::numeric FROM sales_orders s LEFT JOIN customers c ON c.id=s.customer_id WHERE x.kind='order' AND s.id=x.id
-  UNION ALL SELECT d.organization_id, d.delivery_note_number, c.name, NULL FROM deliveries d LEFT JOIN customers c ON c.id=d.customer_id WHERE x.kind='delivery' AND d.id=x.id
-  UNION ALL SELECT i.organization_id, i.invoice_number, c.name, i.total::numeric FROM invoices i LEFT JOIN customers c ON c.id=i.customer_id WHERE x.kind='invoice' AND i.id=x.id
-  UNION ALL SELECT k.organization_id, k.reconciliation_status, c.name, k.amount::numeric FROM delivery_collections k LEFT JOIN customers c ON c.id=k.customer_id WHERE x.kind='collection' AND k.id=x.id
-  UNION ALL SELECT p.organization_id, p.receipt_number, c.name, p.amount::numeric FROM customer_payments p LEFT JOIN customers c ON c.id=p.customer_id WHERE x.kind='payment' AND p.id=x.id
-  UNION ALL SELECT w.organization_id, w.kind||' '||w.status, c.name, NULL FROM whatsapp_messages w LEFT JOIN customers c ON c.id=w.customer_id WHERE x.kind='whatsapp' AND w.id=x.id
-  UNION ALL SELECT n.organization_id, n.title, NULL, NULL FROM notifications n WHERE x.kind='notification' AND n.id=x.id
+  SELECT e.organization_id AS org_id, e.expense_number AS label, e.category || ' ' || e.amount || coalesce(' payee ' || e.payee_name, '') AS detail
+    FROM expenses e WHERE x.kind='expense' AND e.id=x.id
+  UNION ALL SELECT l.organization_id, l.leave_type || ' ' || l.start_date, l.status FROM leaves l WHERE x.kind='leave' AND l.id=x.id
+  UNION ALL SELECT n.organization_id, n.title, n.data::text FROM notifications n WHERE x.kind='notification' AND n.id=x.id
 ) f ON TRUE
 LEFT JOIN organizations o ON o.id = f.org_id
 ORDER BY x.kind, x.id;
--- EXPECT: 12 rows, all 'found', customer never 'Sushil Jadhav'. If any is MISSING or
--- belongs to Sushil Jadhav: STOP (Part B would abort anyway).
+-- EXPECT: 5 rows, all 'found' (Sunrise Distributors Pvt. Ltd.). Check the two notifications'
+-- `detail` (data): if one points at an order / invoice / payment of Sushil Jadhav, Part B
+-- aborts (protected check) -- that notification then needs a manual decision.
 
--- A2. WILL DELETE -- explicit 5-Dec set with every child row (table, count, ids).
+-- A2. WILL DELETE -- explicit set with every child row (table, count, ids).
 WITH x(kind, id) AS (VALUES
   ('expense','01573ecc-ac62-4b3b-ac59-f0dfeff345ea'), ('expense','89f4365b-c1af-45be-ae1c-37ba1c61ce84'),
   ('leave','3e6ac824-6455-46c7-b0ad-3fc0a987d488'),
-  ('order','20f5296e-dd63-456b-8320-6ea07f58686f'), ('delivery','f0e974ed-1763-422d-94ff-40ae0948211e'),
-  ('invoice','e87e3d52-70ca-4c58-9ba3-d5429f936c83'), ('collection','b3042c75-ac6f-40b1-bfa5-dfc232e69be6'),
-  ('payment','3935c631-d95e-4bd3-b93e-a54ee7c6042c'),
-  ('whatsapp','4bf0a186-ce1b-4449-abb8-155f3fe3951b'), ('whatsapp','66ede51a-0e7c-4f51-93c3-33fc7340e2e8'),
   ('notification','99d838c9-4739-489b-934d-2bb5a4ed8750'), ('notification','a707bf19-c56d-4db4-bf94-96d4281c0068')),
 orgs AS (
   SELECT organization_id AS id FROM expenses WHERE id IN (SELECT id FROM x WHERE kind='expense')
-  UNION SELECT organization_id FROM leaves WHERE id IN (SELECT id FROM x WHERE kind='leave')
-  UNION SELECT organization_id FROM sales_orders WHERE id IN (SELECT id FROM x WHERE kind='order')),
+  UNION SELECT organization_id FROM leaves WHERE id IN (SELECT id FROM x WHERE kind='leave')),
 je AS (SELECT j.id FROM journal_entries j WHERE j.organization_id IN (SELECT id FROM orgs)
-        AND (j.source_id IN (SELECT id FROM x) OR j.reversed_entry_id IN (
-             SELECT id FROM journal_entries WHERE source_id IN (SELECT id FROM x)))),
+        AND (j.source_id IN (SELECT id FROM x WHERE kind='expense') OR j.reversed_entry_id IN (
+             SELECT id FROM journal_entries WHERE source_id IN (SELECT id FROM x WHERE kind='expense')))),
 plan(seq, tbl, id) AS (
   SELECT 1, 'notifications', n.id FROM notifications n
    WHERE n.id IN (SELECT id FROM x WHERE kind='notification')
       OR (n.organization_id IN (SELECT id FROM orgs) AND (
           (n.data::jsonb ->> 'expense_id') IN (SELECT id FROM x WHERE kind='expense')
-       OR (n.data::jsonb ->> 'leave_id') IN (SELECT id FROM x WHERE kind='leave')
-       OR (n.data::jsonb ->> 'order_id') IN (SELECT id FROM x WHERE kind='order')
-       OR (n.data::jsonb ->> 'invoice_id') IN (SELECT id FROM x WHERE kind='invoice')
-       OR (n.data::jsonb ->> 'delivery_id') IN (SELECT id FROM x WHERE kind='delivery')
-       OR (n.data::jsonb ->> 'payment_id') IN (SELECT id FROM x WHERE kind='payment')
-       OR (n.data::jsonb ->> 'collection_id') IN (SELECT id FROM x WHERE kind='collection')))
-  UNION ALL SELECT 2, 'activity_logs', a.id FROM activity_logs a WHERE a.organization_id IN (SELECT id FROM orgs) AND a.entity_id IN (SELECT id FROM x)
+       OR (n.data::jsonb ->> 'leave_id') IN (SELECT id FROM x WHERE kind='leave')))
+  UNION ALL SELECT 2, 'activity_logs', a.id FROM activity_logs a WHERE a.organization_id IN (SELECT id FROM orgs) AND a.entity_id IN (SELECT id FROM x WHERE kind IN ('expense','leave'))
   UNION ALL SELECT 3, 'journal_lines', l.id FROM journal_lines l WHERE l.journal_entry_id IN (SELECT id FROM je)
   UNION ALL SELECT 4, 'journal_entries', id FROM je
-  UNION ALL SELECT 5, 'whatsapp_messages', w.id FROM whatsapp_messages w WHERE w.id IN (SELECT id FROM x WHERE kind='whatsapp') OR w.order_id IN (SELECT id FROM x WHERE kind='order')
-  UNION ALL SELECT 6, 'customer_payment_allocations', a.id FROM customer_payment_allocations a WHERE a.customer_payment_id IN (SELECT id FROM x WHERE kind='payment') OR a.invoice_id IN (SELECT id FROM x WHERE kind='invoice')
-  UNION ALL SELECT 7, 'payment_splits', s.id FROM payment_splits s WHERE s.payment_id IN (SELECT id FROM x WHERE kind='payment')
-  UNION ALL SELECT 8, 'delivery_collection_allocations', a.id FROM delivery_collection_allocations a WHERE a.delivery_collection_id IN (SELECT id FROM x WHERE kind='collection') OR a.invoice_id IN (SELECT id FROM x WHERE kind='invoice')
-  UNION ALL SELECT 9, 'delivery_collections', id FROM delivery_collections WHERE id IN (SELECT id FROM x WHERE kind='collection')
-  UNION ALL SELECT 10, 'customer_payments', id FROM customer_payments WHERE id IN (SELECT id FROM x WHERE kind='payment')
-  UNION ALL SELECT 11, 'invoice_payment_links', l.id FROM invoice_payment_links l WHERE l.invoice_id IN (SELECT id FROM x WHERE kind='invoice')
-  UNION ALL SELECT 12, 'invoice_items', i.id FROM invoice_items i WHERE i.invoice_id IN (SELECT id FROM x WHERE kind='invoice')
-  UNION ALL SELECT 13, 'invoices', id FROM invoices WHERE id IN (SELECT id FROM x WHERE kind='invoice')
-  UNION ALL SELECT 14, 'delivery_history', h.id FROM delivery_history h WHERE h.delivery_id IN (SELECT id FROM x WHERE kind='delivery')
-  UNION ALL SELECT 15, 'delivery_items', i.id FROM delivery_items i WHERE i.delivery_id IN (SELECT id FROM x WHERE kind='delivery')
-  UNION ALL SELECT 16, 'deliveries', id FROM deliveries WHERE id IN (SELECT id FROM x WHERE kind='delivery')
-  UNION ALL SELECT 17, 'stock_reservations', r.id FROM stock_reservations r WHERE r.order_id IN (SELECT id FROM x WHERE kind='order')
-  UNION ALL SELECT 18, 'sales_order_items', i.id FROM sales_order_items i WHERE i.order_id IN (SELECT id FROM x WHERE kind='order')
-  UNION ALL SELECT 19, 'sales_orders', id FROM sales_orders WHERE id IN (SELECT id FROM x WHERE kind='order')
-  UNION ALL SELECT 20, 'expense_items', i.id FROM expense_items i WHERE i.expense_id IN (SELECT id FROM x WHERE kind='expense')
-  UNION ALL SELECT 21, 'expenses', id FROM expenses WHERE id IN (SELECT id FROM x WHERE kind='expense')
-  UNION ALL SELECT 22, 'leaves', id FROM leaves WHERE id IN (SELECT id FROM x WHERE kind='leave'))
+  UNION ALL SELECT 5, 'expense_items', i.id FROM expense_items i WHERE i.expense_id IN (SELECT id FROM x WHERE kind='expense')
+  UNION ALL SELECT 6, 'expenses', id FROM expenses WHERE id IN (SELECT id FROM x WHERE kind='expense')
+  UNION ALL SELECT 7, 'leaves', id FROM leaves WHERE id IN (SELECT id FROM x WHERE kind='leave'))
 SELECT seq, tbl AS "table", count(*) AS rows, string_agg(id, ', ' ORDER BY id) AS ids
 FROM plan GROUP BY seq, tbl ORDER BY seq;
--- Tables with 0 rows are not listed. These counts are what Part B's dry run reports
--- under the keys "x:<table>".
+-- Tables with 0 rows are not listed. Part B's dry run reports the same counts as "x:<table>".
 
--- A3. NEEDS MANUAL DECISION -- guard: rows OUTSIDE the explicit set that point INTO it.
---     Deleting would cascade into them or null their link. EXPECT: 0 rows.
---     (Part B aborts if any row appears here.)
+-- A3. Protected check + info for the explicit set. EXPECT: 0 rows in both queries.
+--     (a) explicit notification / expense pointing at Sushil Jadhav's records -> Part B aborts.
 WITH x(kind, id) AS (VALUES
-  ('order','20f5296e-dd63-456b-8320-6ea07f58686f'), ('delivery','f0e974ed-1763-422d-94ff-40ae0948211e'),
-  ('invoice','e87e3d52-70ca-4c58-9ba3-d5429f936c83'), ('collection','b3042c75-ac6f-40b1-bfa5-dfc232e69be6'),
-  ('payment','3935c631-d95e-4bd3-b93e-a54ee7c6042c')),
-o AS (SELECT id FROM x WHERE kind='order'), d AS (SELECT id FROM x WHERE kind='delivery'),
-i AS (SELECT id FROM x WHERE kind='invoice'), k AS (SELECT id FROM x WHERE kind='collection'),
-p AS (SELECT id FROM x WHERE kind='payment')
-SELECT * FROM (
-  SELECT 'other invoice of the QA order' AS reference, id FROM invoices WHERE order_id IN (SELECT id FROM o) AND id NOT IN (SELECT id FROM i)
-  UNION ALL SELECT 'invoice linked to the QA delivery', id FROM invoices WHERE delivery_id IN (SELECT id FROM d) AND id NOT IN (SELECT id FROM i)
-  UNION ALL SELECT 'credit note of the QA invoice', id FROM invoices WHERE credit_note_for_invoice_id IN (SELECT id FROM i)
-  UNION ALL SELECT 'other delivery of the QA order', id FROM deliveries WHERE sales_order_id IN (SELECT id FROM o) AND id NOT IN (SELECT id FROM d)
-  UNION ALL SELECT 'other payment on the QA order/invoice', id FROM customer_payments WHERE (order_id IN (SELECT id FROM o) OR invoice_id IN (SELECT id FROM i)) AND id NOT IN (SELECT id FROM p)
-  UNION ALL SELECT 'other collection on the QA order/delivery/payment', id FROM delivery_collections WHERE (sales_order_id IN (SELECT id FROM o) OR delivery_id IN (SELECT id FROM d) OR customer_payment_id IN (SELECT id FROM p)) AND id NOT IN (SELECT id FROM k)
-  UNION ALL SELECT 'QA payment allocated to ANOTHER invoice / other payment on QA invoice', id FROM customer_payment_allocations WHERE (customer_payment_id IN (SELECT id FROM p) AND invoice_id NOT IN (SELECT id FROM i)) OR (invoice_id IN (SELECT id FROM i) AND customer_payment_id NOT IN (SELECT id FROM p))
-  UNION ALL SELECT 'QA collection allocated to ANOTHER invoice / other collection on QA invoice', id FROM delivery_collection_allocations WHERE (delivery_collection_id IN (SELECT id FROM k) AND invoice_id NOT IN (SELECT id FROM i)) OR (invoice_id IN (SELECT id FROM i) AND delivery_collection_id NOT IN (SELECT id FROM k))
-  UNION ALL SELECT 'sales return on the QA invoice', id FROM sales_returns WHERE invoice_reference_id IN (SELECT id FROM i) OR credit_note_id IN (SELECT id FROM i)
-  UNION ALL SELECT 'quotation converted to the QA order', id FROM quotations WHERE converted_order_id IN (SELECT id FROM o)
-  UNION ALL SELECT 'other invoice line on a QA delivery line', id FROM invoice_items WHERE delivery_item_id IN (SELECT id FROM delivery_items WHERE delivery_id IN (SELECT id FROM d)) AND invoice_id NOT IN (SELECT id FROM i)
-  UNION ALL SELECT 'return line on a QA invoice line', id FROM return_items WHERE invoice_item_id IN (SELECT id FROM invoice_items WHERE invoice_id IN (SELECT id FROM i))
-  UNION ALL SELECT 'Day-End that counts the QA collection', id FROM delivery_day_ends WHERE collection_ids::jsonb ? (SELECT id FROM k LIMIT 1)
-) g ORDER BY 1;
-
--- A4. NEEDS MANUAL DECISION -- stock / customer effects of the explicit QA order (READ ONLY,
---     never deleted by Part B). stock_movements have no id link to orders/deliveries (only
---     the free-text note), and real products/warehouses are involved, so these stay.
-SELECT 'stock_movement' AS what, m.id, m.created_at, m.movement_type, m.quantity, m.balance_after,
-       p.name AS product, m.note
-FROM stock_movements m JOIN products p ON p.id = m.product_id
-WHERE m.organization_id = (SELECT organization_id FROM sales_orders WHERE id='20f5296e-dd63-456b-8320-6ea07f58686f')
-  AND (m.note ILIKE '%' || (SELECT order_number FROM sales_orders WHERE id='20f5296e-dd63-456b-8320-6ea07f58686f') || '%'
-    OR m.note ILIKE '%' || (SELECT delivery_note_number FROM deliveries WHERE id='f0e974ed-1763-422d-94ff-40ae0948211e') || '%')
-ORDER BY m.created_at;
-SELECT 'delivery line' AS what, di.id, p.name AS product, di.planned_quantity, di.loaded_quantity, di.delivered_quantity
-FROM delivery_items di LEFT JOIN products p ON p.id = di.product_id
-WHERE di.delivery_id = 'f0e974ed-1763-422d-94ff-40ae0948211e';
-SELECT 'customer of the QA order' AS what, c.id, c.name, c.total_billed, c.total_received, c.outstanding_balance,
-       (SELECT total FROM invoices WHERE id='e87e3d52-70ca-4c58-9ba3-d5429f936c83') AS qa_invoice_total,
-       (SELECT amount FROM customer_payments WHERE id='3935c631-d95e-4bd3-b93e-a54ee7c6042c') AS qa_payment_amount
-FROM customers c WHERE c.id = (SELECT customer_id FROM sales_orders WHERE id='20f5296e-dd63-456b-8320-6ea07f58686f');
+  ('expense','01573ecc-ac62-4b3b-ac59-f0dfeff345ea'), ('expense','89f4365b-c1af-45be-ae1c-37ba1c61ce84'),
+  ('leave','3e6ac824-6455-46c7-b0ad-3fc0a987d488'),
+  ('notification','99d838c9-4739-489b-934d-2bb5a4ed8750'), ('notification','a707bf19-c56d-4db4-bf94-96d4281c0068')),
+sushil AS (
+  SELECT 'customer' AS k, c.id FROM customers c WHERE lower(trim(c.name)) = 'sushil jadhav'
+  UNION ALL SELECT 'order', s.id FROM sales_orders s LEFT JOIN customers c ON c.id = s.customer_id
+    WHERE lower(trim(c.name)) = 'sushil jadhav' OR s.order_number IN ('SO-10001-2026-1260','SO-10001-2026-1262')
+  UNION ALL SELECT 'invoice', i.id FROM invoices i LEFT JOIN customers c ON c.id = i.customer_id
+    WHERE lower(trim(c.name)) = 'sushil jadhav' OR i.invoice_number = 'IN-10001-2026-0208'
+  UNION ALL SELECT 'payment', p.id FROM customer_payments p LEFT JOIN customers c ON c.id = p.customer_id
+    WHERE lower(trim(c.name)) = 'sushil jadhav' OR p.receipt_number = 'RCPT-2026-1012'
+  UNION ALL SELECT 'delivery', d.id FROM deliveries d JOIN customers c ON c.id = d.customer_id WHERE lower(trim(c.name)) = 'sushil jadhav'
+  UNION ALL SELECT 'collection', k.id FROM delivery_collections k JOIN customers c ON c.id = k.customer_id WHERE lower(trim(c.name)) = 'sushil jadhav'
+  UNION ALL SELECT 'whatsapp', w.id FROM whatsapp_messages w JOIN customers c ON c.id = w.customer_id WHERE lower(trim(c.name)) = 'sushil jadhav')
+SELECT w AS protected_reference FROM (
+    SELECT 'notification ' || n.id || ' -> ' || s.k || ' ' || s.id AS w
+      FROM notifications n JOIN sushil s ON s.id IN (n.data::jsonb ->> 'customer_id', n.data::jsonb ->> 'order_id',
+           n.data::jsonb ->> 'invoice_id', n.data::jsonb ->> 'payment_id', n.data::jsonb ->> 'delivery_id',
+           n.data::jsonb ->> 'collection_id', n.data::jsonb ->> 'whatsapp_id')
+     WHERE n.id IN (SELECT id FROM x WHERE kind='notification')
+    UNION ALL SELECT 'expense ' || e.expense_number || ' payee Sushil Jadhav' FROM expenses e
+     WHERE e.id IN (SELECT id FROM x WHERE kind='expense') AND lower(trim(coalesce(e.payee_name,''))) = 'sushil jadhav') z;
+--     (b) INFO, does not block: a saved cash reconciliation on a QA expense's date stores
+--     expenses_paid including that expense, so its stored figures would be off afterwards.
+SELECT cr.id, cr.reconciliation_date, cr.status, cr.expenses_paid
+FROM cash_reconciliations cr
+WHERE (cr.organization_id, cr.reconciliation_date) IN (
+  SELECT e.organization_id, e.expense_date::date FROM expenses e
+  WHERE e.id IN ('01573ecc-ac62-4b3b-ac59-f0dfeff345ea','89f4365b-c1af-45be-ae1c-37ba1c61ce84'));
 
 -- A5. QA-pattern organizations: plan, size, and the PROTECTED-RECORD CHECK.
 WITH prot AS (
@@ -235,7 +197,8 @@ FROM fk, q, LATERAL (SELECT (xpath('/row/n/text()', query_to_xml(format(
    fk.child, coalesce(q.ids,'{}'), fk.col, fk.parent, coalesce(q.ids,'{}')), false, true, '')))[1]::text::bigint AS n) z
 WHERE n > 0;
 
--- A9. STORAGE -- files of the QA orgs and of the explicit QA records. NOT deleted by SQL.
+-- A9. STORAGE -- files of the QA orgs and of the explicit QA expenses. NOT deleted by SQL
+--     (stored_files has no FK to organizations: the org delete leaves these rows behind).
 WITH prot AS (
   SELECT c.organization_id AS org_id FROM customers c WHERE lower(trim(c.name)) = 'sushil jadhav'
   UNION SELECT organization_id FROM sales_orders WHERE order_number IN ('SO-10001-2026-1260','SO-10001-2026-1262')
@@ -250,18 +213,7 @@ SELECT 'QA org file' AS linked_to, o.name AS owner, f.id AS stored_file_id, f.fi
 FROM stored_files f JOIN organizations o ON o.id = f.organization_id WHERE f.organization_id IN (SELECT id FROM q)
 UNION ALL
 SELECT 'QA expense receipt', e.expense_number, NULL, NULL, e.receipt_url, NULL, NULL, NULL FROM expenses e
- WHERE e.id IN ('01573ecc-ac62-4b3b-ac59-f0dfeff345ea','89f4365b-c1af-45be-ae1c-37ba1c61ce84') AND coalesce(e.receipt_url,'') <> ''
-UNION ALL
-SELECT 'QA WhatsApp document', w.kind, NULL, w.document_name, w.document_url, NULL, NULL, NULL FROM whatsapp_messages w
- WHERE (w.id IN ('4bf0a186-ce1b-4449-abb8-155f3fe3951b','66ede51a-0e7c-4f51-93c3-33fc7340e2e8')
-        OR w.order_id = '20f5296e-dd63-456b-8320-6ea07f58686f') AND coalesce(w.document_url,'') <> ''
-UNION ALL
-SELECT 'QA payment proof', p.receipt_number, NULL, NULL, p.payment_proof_url, NULL, NULL, NULL FROM customer_payments p
- WHERE p.id = '3935c631-d95e-4bd3-b93e-a54ee7c6042c' AND coalesce(p.payment_proof_url,'') <> ''
-UNION ALL
-SELECT 'QA delivery POD', d.delivery_note_number, NULL, NULL, d.pod_photo_file_ids::text || ' ' || coalesce(d.pod_signature_file_id,''), NULL, NULL, NULL
- FROM deliveries d WHERE d.id = 'f0e974ed-1763-422d-94ff-40ae0948211e'
-   AND (coalesce(d.pod_photo_file_ids::text,'null') NOT IN ('null','[]') OR d.pod_signature_file_id IS NOT NULL);
+ WHERE e.id IN ('01573ecc-ac62-4b3b-ac59-f0dfeff345ea','89f4365b-c1af-45be-ae1c-37ba1c61ce84') AND coalesce(e.receipt_url,'') <> '';
 
 -- A10. WILL NOT DELETE -- protected records (must all still exist after cleanup).
 SELECT 'customer' AS kind, c.name AS label, o.name AS organization, c.outstanding_balance::text AS info
@@ -305,99 +257,61 @@ BEGIN
     RAISE EXCEPTION 'Real run needs `expected`: paste the json from the dry run. Nothing changed.';
   END IF;
 
-  -- ---------------- (1) explicit 5-Dec ids ----------------
+  -- ---------------- (1) explicit ids: 2 expenses, 1 leave, 2 notifications ----------------
   CREATE TEMP TABLE x (kind text NOT NULL, id varchar(36) NOT NULL) ON COMMIT DROP;
   INSERT INTO x VALUES
     ('expense','01573ecc-ac62-4b3b-ac59-f0dfeff345ea'), ('expense','89f4365b-c1af-45be-ae1c-37ba1c61ce84'),
     ('leave','3e6ac824-6455-46c7-b0ad-3fc0a987d488'),
-    ('order','20f5296e-dd63-456b-8320-6ea07f58686f'), ('delivery','f0e974ed-1763-422d-94ff-40ae0948211e'),
-    ('invoice','e87e3d52-70ca-4c58-9ba3-d5429f936c83'), ('collection','b3042c75-ac6f-40b1-bfa5-dfc232e69be6'),
-    ('payment','3935c631-d95e-4bd3-b93e-a54ee7c6042c'),
-    ('whatsapp','4bf0a186-ce1b-4449-abb8-155f3fe3951b'), ('whatsapp','66ede51a-0e7c-4f51-93c3-33fc7340e2e8'),
     ('notification','99d838c9-4739-489b-934d-2bb5a4ed8750'), ('notification','a707bf19-c56d-4db4-bf94-96d4281c0068');
 
   -- every id must exist
   SELECT string_agg(x.kind || ' ' || x.id, ', ') INTO msg FROM x WHERE NOT EXISTS (
     SELECT 1 FROM expenses WHERE x.kind='expense' AND id=x.id UNION ALL SELECT 1 FROM leaves WHERE x.kind='leave' AND id=x.id
-    UNION ALL SELECT 1 FROM sales_orders WHERE x.kind='order' AND id=x.id UNION ALL SELECT 1 FROM deliveries WHERE x.kind='delivery' AND id=x.id
-    UNION ALL SELECT 1 FROM invoices WHERE x.kind='invoice' AND id=x.id UNION ALL SELECT 1 FROM delivery_collections WHERE x.kind='collection' AND id=x.id
-    UNION ALL SELECT 1 FROM customer_payments WHERE x.kind='payment' AND id=x.id UNION ALL SELECT 1 FROM whatsapp_messages WHERE x.kind='whatsapp' AND id=x.id
     UNION ALL SELECT 1 FROM notifications WHERE x.kind='notification' AND id=x.id);
   IF msg IS NOT NULL THEN RAISE EXCEPTION 'Explicit id not found (already deleted / wrong id): %. Nothing changed.', msg; END IF;
 
-  -- protected check: nothing in the explicit set may be Sushil Jadhav's or a protected number
+  -- protected check (same as A3a): nothing in the explicit set may point at Sushil Jadhav's records
+  WITH sushil AS (
+  SELECT 'customer' AS k, c.id FROM customers c WHERE lower(trim(c.name)) = 'sushil jadhav'
+  UNION ALL SELECT 'order', s.id FROM sales_orders s LEFT JOIN customers c ON c.id = s.customer_id
+    WHERE lower(trim(c.name)) = 'sushil jadhav' OR s.order_number IN ('SO-10001-2026-1260','SO-10001-2026-1262')
+  UNION ALL SELECT 'invoice', i.id FROM invoices i LEFT JOIN customers c ON c.id = i.customer_id
+    WHERE lower(trim(c.name)) = 'sushil jadhav' OR i.invoice_number = 'IN-10001-2026-0208'
+  UNION ALL SELECT 'payment', p.id FROM customer_payments p LEFT JOIN customers c ON c.id = p.customer_id
+    WHERE lower(trim(c.name)) = 'sushil jadhav' OR p.receipt_number = 'RCPT-2026-1012'
+  UNION ALL SELECT 'delivery', d.id FROM deliveries d JOIN customers c ON c.id = d.customer_id WHERE lower(trim(c.name)) = 'sushil jadhav'
+  UNION ALL SELECT 'collection', k.id FROM delivery_collections k JOIN customers c ON c.id = k.customer_id WHERE lower(trim(c.name)) = 'sushil jadhav'
+  UNION ALL SELECT 'whatsapp', w.id FROM whatsapp_messages w JOIN customers c ON c.id = w.customer_id WHERE lower(trim(c.name)) = 'sushil jadhav')
   SELECT string_agg(w, '; ') INTO msg FROM (
-    SELECT 'order ' || s.order_number AS w FROM sales_orders s LEFT JOIN customers c ON c.id = s.customer_id
-     WHERE s.id IN (SELECT id FROM x WHERE kind='order') AND (lower(trim(c.name)) = 'sushil jadhav' OR s.order_number IN ('SO-10001-2026-1260','SO-10001-2026-1262'))
-    UNION ALL SELECT 'invoice ' || i.invoice_number FROM invoices i LEFT JOIN customers c ON c.id = i.customer_id
-     WHERE i.id IN (SELECT id FROM x WHERE kind='invoice') AND (lower(trim(c.name)) = 'sushil jadhav' OR i.invoice_number = 'IN-10001-2026-0208')
-    UNION ALL SELECT 'payment ' || p.receipt_number FROM customer_payments p LEFT JOIN customers c ON c.id = p.customer_id
-     WHERE p.id IN (SELECT id FROM x WHERE kind='payment') AND (lower(trim(c.name)) = 'sushil jadhav' OR p.receipt_number = 'RCPT-2026-1012')
-    UNION ALL SELECT 'collection ' || k.id FROM delivery_collections k JOIN customers c ON c.id = k.customer_id
-     WHERE k.id IN (SELECT id FROM x WHERE kind='collection') AND lower(trim(c.name)) = 'sushil jadhav'
-    UNION ALL SELECT 'delivery ' || d.delivery_note_number FROM deliveries d JOIN customers c ON c.id = d.customer_id
-     WHERE d.id IN (SELECT id FROM x WHERE kind='delivery') AND lower(trim(c.name)) = 'sushil jadhav'
-    UNION ALL SELECT 'whatsapp ' || w.id FROM whatsapp_messages w JOIN customers c ON c.id = w.customer_id
-     WHERE (w.id IN (SELECT id FROM x WHERE kind='whatsapp') OR w.order_id IN (SELECT id FROM x WHERE kind='order')) AND lower(trim(c.name)) = 'sushil jadhav') z;
+    SELECT 'notification ' || n.id || ' -> ' || s.k || ' ' || s.id AS w
+      FROM notifications n JOIN sushil s ON s.id IN (n.data::jsonb ->> 'customer_id', n.data::jsonb ->> 'order_id',
+           n.data::jsonb ->> 'invoice_id', n.data::jsonb ->> 'payment_id', n.data::jsonb ->> 'delivery_id',
+           n.data::jsonb ->> 'collection_id', n.data::jsonb ->> 'whatsapp_id')
+     WHERE n.id IN (SELECT id FROM x WHERE kind='notification')
+    UNION ALL SELECT 'expense ' || e.expense_number || ' payee Sushil Jadhav' FROM expenses e
+     WHERE e.id IN (SELECT id FROM x WHERE kind='expense') AND lower(trim(coalesce(e.payee_name,''))) = 'sushil jadhav') z;
   IF msg IS NOT NULL THEN RAISE EXCEPTION 'PROTECTED record in the explicit set: %. Nothing changed.', msg; END IF;
-
-  -- guard (same as A3): rows outside the set pointing into it
-  SELECT string_agg(reference, '; ') INTO msg FROM (
-    SELECT 'other invoice of the QA order' AS reference FROM invoices WHERE order_id IN (SELECT id FROM x WHERE kind='order') AND id NOT IN (SELECT id FROM x WHERE kind='invoice')
-    UNION ALL SELECT 'invoice linked to the QA delivery' FROM invoices WHERE delivery_id IN (SELECT id FROM x WHERE kind='delivery') AND id NOT IN (SELECT id FROM x WHERE kind='invoice')
-    UNION ALL SELECT 'credit note of the QA invoice' FROM invoices WHERE credit_note_for_invoice_id IN (SELECT id FROM x WHERE kind='invoice')
-    UNION ALL SELECT 'other delivery of the QA order' FROM deliveries WHERE sales_order_id IN (SELECT id FROM x WHERE kind='order') AND id NOT IN (SELECT id FROM x WHERE kind='delivery')
-    UNION ALL SELECT 'other payment on the QA order/invoice' FROM customer_payments WHERE (order_id IN (SELECT id FROM x WHERE kind='order') OR invoice_id IN (SELECT id FROM x WHERE kind='invoice')) AND id NOT IN (SELECT id FROM x WHERE kind='payment')
-    UNION ALL SELECT 'other collection on the QA order/delivery/payment' FROM delivery_collections WHERE (sales_order_id IN (SELECT id FROM x WHERE kind='order') OR delivery_id IN (SELECT id FROM x WHERE kind='delivery') OR customer_payment_id IN (SELECT id FROM x WHERE kind='payment')) AND id NOT IN (SELECT id FROM x WHERE kind='collection')
-    UNION ALL SELECT 'payment allocation crossing the QA set' FROM customer_payment_allocations WHERE (customer_payment_id IN (SELECT id FROM x WHERE kind='payment') AND invoice_id NOT IN (SELECT id FROM x WHERE kind='invoice')) OR (invoice_id IN (SELECT id FROM x WHERE kind='invoice') AND customer_payment_id NOT IN (SELECT id FROM x WHERE kind='payment'))
-    UNION ALL SELECT 'collection allocation crossing the QA set' FROM delivery_collection_allocations WHERE (delivery_collection_id IN (SELECT id FROM x WHERE kind='collection') AND invoice_id NOT IN (SELECT id FROM x WHERE kind='invoice')) OR (invoice_id IN (SELECT id FROM x WHERE kind='invoice') AND delivery_collection_id NOT IN (SELECT id FROM x WHERE kind='collection'))
-    UNION ALL SELECT 'sales return on the QA invoice' FROM sales_returns WHERE invoice_reference_id IN (SELECT id FROM x WHERE kind='invoice') OR credit_note_id IN (SELECT id FROM x WHERE kind='invoice')
-    UNION ALL SELECT 'quotation converted to the QA order' FROM quotations WHERE converted_order_id IN (SELECT id FROM x WHERE kind='order')
-    UNION ALL SELECT 'other invoice line on a QA delivery line' FROM invoice_items WHERE delivery_item_id IN (SELECT id FROM delivery_items WHERE delivery_id IN (SELECT id FROM x WHERE kind='delivery')) AND invoice_id NOT IN (SELECT id FROM x WHERE kind='invoice')
-    UNION ALL SELECT 'return line on a QA invoice line' FROM return_items WHERE invoice_item_id IN (SELECT id FROM invoice_items WHERE invoice_id IN (SELECT id FROM x WHERE kind='invoice'))
-    UNION ALL SELECT 'Day-End counts the QA collection' FROM delivery_day_ends WHERE collection_ids::jsonb ? (SELECT id FROM x WHERE kind='collection' LIMIT 1)) g;
-  IF msg IS NOT NULL THEN RAISE EXCEPTION 'GUARD (explicit set): %. NEEDS MANUAL DECISION. Nothing changed.', msg; END IF;
 
   -- plan (same selectors as A2)
   CREATE TEMP TABLE xo ON COMMIT DROP AS
     SELECT organization_id AS id FROM expenses WHERE id IN (SELECT id FROM x WHERE kind='expense')
-    UNION SELECT organization_id FROM leaves WHERE id IN (SELECT id FROM x WHERE kind='leave')
-    UNION SELECT organization_id FROM sales_orders WHERE id IN (SELECT id FROM x WHERE kind='order');
+    UNION SELECT organization_id FROM leaves WHERE id IN (SELECT id FROM x WHERE kind='leave');
   CREATE TEMP TABLE xje ON COMMIT DROP AS
     SELECT j.id FROM journal_entries j WHERE j.organization_id IN (SELECT id FROM xo)
-      AND (j.source_id IN (SELECT id FROM x) OR j.reversed_entry_id IN (SELECT id FROM journal_entries WHERE source_id IN (SELECT id FROM x)));
+      AND (j.source_id IN (SELECT id FROM x WHERE kind='expense')
+           OR j.reversed_entry_id IN (SELECT id FROM journal_entries WHERE source_id IN (SELECT id FROM x WHERE kind='expense')));
   CREATE TEMP TABLE xp (seq int, tbl text, id varchar(36)) ON COMMIT DROP;
   INSERT INTO xp SELECT 1, 'notifications', n.id FROM notifications n
    WHERE n.id IN (SELECT id FROM x WHERE kind='notification')
       OR (n.organization_id IN (SELECT id FROM xo) AND (
           (n.data::jsonb ->> 'expense_id') IN (SELECT id FROM x WHERE kind='expense')
-       OR (n.data::jsonb ->> 'leave_id') IN (SELECT id FROM x WHERE kind='leave')
-       OR (n.data::jsonb ->> 'order_id') IN (SELECT id FROM x WHERE kind='order')
-       OR (n.data::jsonb ->> 'invoice_id') IN (SELECT id FROM x WHERE kind='invoice')
-       OR (n.data::jsonb ->> 'delivery_id') IN (SELECT id FROM x WHERE kind='delivery')
-       OR (n.data::jsonb ->> 'payment_id') IN (SELECT id FROM x WHERE kind='payment')
-       OR (n.data::jsonb ->> 'collection_id') IN (SELECT id FROM x WHERE kind='collection')));
-  INSERT INTO xp SELECT 2, 'activity_logs', a.id FROM activity_logs a WHERE a.organization_id IN (SELECT id FROM xo) AND a.entity_id IN (SELECT id FROM x);
+       OR (n.data::jsonb ->> 'leave_id') IN (SELECT id FROM x WHERE kind='leave')));
+  INSERT INTO xp SELECT 2, 'activity_logs', a.id FROM activity_logs a WHERE a.organization_id IN (SELECT id FROM xo) AND a.entity_id IN (SELECT id FROM x WHERE kind IN ('expense','leave'));
   INSERT INTO xp SELECT 3, 'journal_lines', l.id FROM journal_lines l WHERE l.journal_entry_id IN (SELECT id FROM xje);
   INSERT INTO xp SELECT 4, 'journal_entries', id FROM xje;
-  INSERT INTO xp SELECT 5, 'whatsapp_messages', w.id FROM whatsapp_messages w WHERE w.id IN (SELECT id FROM x WHERE kind='whatsapp') OR w.order_id IN (SELECT id FROM x WHERE kind='order');
-  INSERT INTO xp SELECT 6, 'customer_payment_allocations', a.id FROM customer_payment_allocations a WHERE a.customer_payment_id IN (SELECT id FROM x WHERE kind='payment') OR a.invoice_id IN (SELECT id FROM x WHERE kind='invoice');
-  INSERT INTO xp SELECT 7, 'payment_splits', s.id FROM payment_splits s WHERE s.payment_id IN (SELECT id FROM x WHERE kind='payment');
-  INSERT INTO xp SELECT 8, 'delivery_collection_allocations', a.id FROM delivery_collection_allocations a WHERE a.delivery_collection_id IN (SELECT id FROM x WHERE kind='collection') OR a.invoice_id IN (SELECT id FROM x WHERE kind='invoice');
-  INSERT INTO xp SELECT 9, 'delivery_collections', id FROM delivery_collections WHERE id IN (SELECT id FROM x WHERE kind='collection');
-  INSERT INTO xp SELECT 10, 'customer_payments', id FROM customer_payments WHERE id IN (SELECT id FROM x WHERE kind='payment');
-  INSERT INTO xp SELECT 11, 'invoice_payment_links', l.id FROM invoice_payment_links l WHERE l.invoice_id IN (SELECT id FROM x WHERE kind='invoice');
-  INSERT INTO xp SELECT 12, 'invoice_items', i.id FROM invoice_items i WHERE i.invoice_id IN (SELECT id FROM x WHERE kind='invoice');
-  INSERT INTO xp SELECT 13, 'invoices', id FROM invoices WHERE id IN (SELECT id FROM x WHERE kind='invoice');
-  INSERT INTO xp SELECT 14, 'delivery_history', h.id FROM delivery_history h WHERE h.delivery_id IN (SELECT id FROM x WHERE kind='delivery');
-  INSERT INTO xp SELECT 15, 'delivery_items', i.id FROM delivery_items i WHERE i.delivery_id IN (SELECT id FROM x WHERE kind='delivery');
-  INSERT INTO xp SELECT 16, 'deliveries', id FROM deliveries WHERE id IN (SELECT id FROM x WHERE kind='delivery');
-  INSERT INTO xp SELECT 17, 'stock_reservations', r.id FROM stock_reservations r WHERE r.order_id IN (SELECT id FROM x WHERE kind='order');
-  INSERT INTO xp SELECT 18, 'sales_order_items', i.id FROM sales_order_items i WHERE i.order_id IN (SELECT id FROM x WHERE kind='order');
-  INSERT INTO xp SELECT 19, 'sales_orders', id FROM sales_orders WHERE id IN (SELECT id FROM x WHERE kind='order');
-  INSERT INTO xp SELECT 20, 'expense_items', i.id FROM expense_items i WHERE i.expense_id IN (SELECT id FROM x WHERE kind='expense');
-  INSERT INTO xp SELECT 21, 'expenses', id FROM expenses WHERE id IN (SELECT id FROM x WHERE kind='expense');
-  INSERT INTO xp SELECT 22, 'leaves', id FROM leaves WHERE id IN (SELECT id FROM x WHERE kind='leave');
+  INSERT INTO xp SELECT 5, 'expense_items', i.id FROM expense_items i WHERE i.expense_id IN (SELECT id FROM x WHERE kind='expense');
+  INSERT INTO xp SELECT 6, 'expenses', id FROM expenses WHERE id IN (SELECT id FROM x WHERE kind='expense');
+  INSERT INTO xp SELECT 7, 'leaves', id FROM leaves WHERE id IN (SELECT id FROM x WHERE kind='leave');
 
   -- delete, children first; each delete must remove exactly the planned rows
   FOR rec IN SELECT tbl, min(seq) AS seq, count(*) AS planned FROM xp GROUP BY tbl ORDER BY 2 LOOP
@@ -489,24 +403,25 @@ $cleanup$;
 -- PART C -- POST-DELETE VERIFY (SELECT only)
 -- #####################################################################################
 
--- C1. Explicit 5-Dec ids: EXPECT every count = 0.
+-- C1. Explicit ids: EXPECT every count = 0 (last row: only the QA-TEST-LAUNCH orgs that A5
+--     marked "NEEDS MANUAL DECISION"; production: 0).
 SELECT 'expenses' AS t, count(*) FROM expenses WHERE id IN ('01573ecc-ac62-4b3b-ac59-f0dfeff345ea','89f4365b-c1af-45be-ae1c-37ba1c61ce84')
 UNION ALL SELECT 'expense_items', count(*) FROM expense_items WHERE expense_id IN ('01573ecc-ac62-4b3b-ac59-f0dfeff345ea','89f4365b-c1af-45be-ae1c-37ba1c61ce84')
+UNION ALL SELECT 'journal_entries of the QA expenses', count(*) FROM journal_entries WHERE source_id IN ('01573ecc-ac62-4b3b-ac59-f0dfeff345ea','89f4365b-c1af-45be-ae1c-37ba1c61ce84')
 UNION ALL SELECT 'leaves', count(*) FROM leaves WHERE id = '3e6ac824-6455-46c7-b0ad-3fc0a987d488'
-UNION ALL SELECT 'sales_orders', count(*) FROM sales_orders WHERE id = '20f5296e-dd63-456b-8320-6ea07f58686f'
-UNION ALL SELECT 'sales_order_items', count(*) FROM sales_order_items WHERE order_id = '20f5296e-dd63-456b-8320-6ea07f58686f'
-UNION ALL SELECT 'stock_reservations', count(*) FROM stock_reservations WHERE order_id = '20f5296e-dd63-456b-8320-6ea07f58686f'
-UNION ALL SELECT 'deliveries', count(*) FROM deliveries WHERE id = 'f0e974ed-1763-422d-94ff-40ae0948211e'
-UNION ALL SELECT 'delivery_items', count(*) FROM delivery_items WHERE delivery_id = 'f0e974ed-1763-422d-94ff-40ae0948211e'
-UNION ALL SELECT 'delivery_history', count(*) FROM delivery_history WHERE delivery_id = 'f0e974ed-1763-422d-94ff-40ae0948211e'
-UNION ALL SELECT 'invoices', count(*) FROM invoices WHERE id = 'e87e3d52-70ca-4c58-9ba3-d5429f936c83'
-UNION ALL SELECT 'invoice_items', count(*) FROM invoice_items WHERE invoice_id = 'e87e3d52-70ca-4c58-9ba3-d5429f936c83'
-UNION ALL SELECT 'delivery_collections', count(*) FROM delivery_collections WHERE id = 'b3042c75-ac6f-40b1-bfa5-dfc232e69be6'
-UNION ALL SELECT 'customer_payments', count(*) FROM customer_payments WHERE id = '3935c631-d95e-4bd3-b93e-a54ee7c6042c'
-UNION ALL SELECT 'whatsapp_messages', count(*) FROM whatsapp_messages WHERE id IN ('4bf0a186-ce1b-4449-abb8-155f3fe3951b','66ede51a-0e7c-4f51-93c3-33fc7340e2e8') OR order_id = '20f5296e-dd63-456b-8320-6ea07f58686f'
 UNION ALL SELECT 'notifications', count(*) FROM notifications WHERE id IN ('99d838c9-4739-489b-934d-2bb5a4ed8750','a707bf19-c56d-4db4-bf94-96d4281c0068')
-UNION ALL SELECT 'journal_entries', count(*) FROM journal_entries WHERE source_id IN ('01573ecc-ac62-4b3b-ac59-f0dfeff345ea','89f4365b-c1af-45be-ae1c-37ba1c61ce84','e87e3d52-70ca-4c58-9ba3-d5429f936c83','3935c631-d95e-4bd3-b93e-a54ee7c6042c','b3042c75-ac6f-40b1-bfa5-dfc232e69be6','20f5296e-dd63-456b-8320-6ea07f58686f','f0e974ed-1763-422d-94ff-40ae0948211e')
-UNION ALL SELECT 'QA-TEST-LAUNCH orgs deleted (remaining = only the excluded ones from A5)', count(*) FROM organizations WHERE name LIKE 'QA-TEST-LAUNCH-%';
+   OR (data::jsonb ->> 'expense_id') IN ('01573ecc-ac62-4b3b-ac59-f0dfeff345ea','89f4365b-c1af-45be-ae1c-37ba1c61ce84')
+   OR (data::jsonb ->> 'leave_id') = '3e6ac824-6455-46c7-b0ad-3fc0a987d488'
+UNION ALL SELECT 'activity_logs', count(*) FROM activity_logs WHERE entity_id IN ('01573ecc-ac62-4b3b-ac59-f0dfeff345ea','89f4365b-c1af-45be-ae1c-37ba1c61ce84','3e6ac824-6455-46c7-b0ad-3fc0a987d488')
+UNION ALL SELECT 'QA-TEST-LAUNCH orgs remaining', count(*) FROM organizations WHERE name LIKE 'QA-TEST-LAUNCH-%';
+
+-- C1b. Sushil Jadhav's 5-Dec records are KEPT: EXPECT 7 rows.
+SELECT 'order' AS kind, order_number AS label FROM sales_orders WHERE id = '20f5296e-dd63-456b-8320-6ea07f58686f'
+UNION ALL SELECT 'delivery', delivery_note_number FROM deliveries WHERE id = 'f0e974ed-1763-422d-94ff-40ae0948211e'
+UNION ALL SELECT 'invoice', invoice_number FROM invoices WHERE id = 'e87e3d52-70ca-4c58-9ba3-d5429f936c83'
+UNION ALL SELECT 'collection', id FROM delivery_collections WHERE id = 'b3042c75-ac6f-40b1-bfa5-dfc232e69be6'
+UNION ALL SELECT 'payment', receipt_number FROM customer_payments WHERE id = '3935c631-d95e-4bd3-b93e-a54ee7c6042c'
+UNION ALL SELECT 'whatsapp', kind FROM whatsapp_messages WHERE id IN ('4bf0a186-ce1b-4449-abb8-155f3fe3951b','66ede51a-0e7c-4f51-93c3-33fc7340e2e8');
 
 -- C2. Orphans: EXPECT every count = 0.
 SELECT 'payment allocations without payment/invoice' AS t, count(*) FROM customer_payment_allocations a
@@ -548,3 +463,95 @@ SELECT (SELECT count(*) FROM organizations) AS organizations, (SELECT count(*) F
        (SELECT md5(string_agg(t::text, '|' ORDER BY id)) FROM plans t) AS plans_fingerprint,
        (SELECT string_agg(version_num, ',') FROM alembic_version) AS alembic_version,
        (SELECT count(*) FROM customers WHERE lower(trim(name)) = 'sushil jadhav') AS sushil_jadhav_customers;
+
+
+-- #####################################################################################
+-- PART E -- READ-ONLY inventory of the remaining QA data inside Sunrise Distributors Pvt. Ltd.
+--           (20ddc7f5-225f-46dc-af7d-5cd25228dd74). Names LIKE 'QA-TEST%' or 'QA-PR%'.
+--           For the NEXT round only: nothing here is deleted.
+-- #####################################################################################
+
+-- E1. Customers, with what hangs off each (anything > 0 makes it a transaction-linked delete).
+SELECT c.id, c.name, c.customer_id AS code, c.created_at, c.total_billed, c.total_received, c.outstanding_balance,
+       (SELECT count(*) FROM sales_orders s WHERE s.customer_id = c.id) AS orders,
+       (SELECT count(*) FROM invoices i WHERE i.customer_id = c.id) AS invoices,
+       (SELECT count(*) FROM customer_payments p WHERE p.customer_id = c.id) AS payments,
+       (SELECT count(*) FROM deliveries d WHERE d.customer_id = c.id) AS deliveries,
+       (SELECT count(*) FROM delivery_collections k WHERE k.customer_id = c.id) AS collections,
+       (SELECT count(*) FROM quotations q WHERE q.customer_id = c.id) AS quotations,
+       (SELECT count(*) FROM whatsapp_messages w WHERE w.customer_id = c.id) AS whatsapp
+FROM customers c
+WHERE c.organization_id = '20ddc7f5-225f-46dc-af7d-5cd25228dd74' AND (c.name LIKE 'QA-TEST%' OR c.name LIKE 'QA-PR%')
+ORDER BY c.created_at;
+
+-- E2. Products, with their use in documents and stock.
+SELECT p.id, p.name, p.sku, p.created_at,
+       (SELECT count(*) FROM sales_order_items i WHERE i.product_id = p.id) AS order_lines,
+       (SELECT count(*) FROM invoice_items i WHERE i.product_id = p.id) AS invoice_lines,
+       (SELECT count(*) FROM delivery_items i WHERE i.product_id = p.id) AS delivery_lines,
+       (SELECT count(*) FROM purchase_invoice_items i WHERE i.product_id = p.id) AS purchase_lines,
+       (SELECT count(*) FROM goods_receipt_note_items i WHERE i.product_id = p.id) AS grn_lines,
+       (SELECT count(*) FROM vehicle_loading_items i WHERE i.product_id = p.id) AS vehicle_load_lines,
+       (SELECT count(*) FROM stock_movements m WHERE m.product_id = p.id) AS stock_movements,
+       (SELECT coalesce(sum(w.on_hand_quantity), 0) FROM warehouse_stock w WHERE w.product_id = p.id) AS on_hand
+FROM products p
+WHERE p.organization_id = '20ddc7f5-225f-46dc-af7d-5cd25228dd74' AND (p.name LIKE 'QA-TEST%' OR p.name LIKE 'QA-PR%')
+ORDER BY p.created_at;
+
+-- E3. Roles, with the users holding them.
+SELECT r.id, r.name, r.created_at,
+       (SELECT count(*) FROM users u WHERE u.role_id = r.id) AS users,
+       (SELECT count(*) FROM users u WHERE u.role_id = r.id AND u.is_active) AS active_users
+FROM roles r
+WHERE r.organization_id = '20ddc7f5-225f-46dc-af7d-5cd25228dd74' AND (r.name LIKE 'QA-TEST%' OR r.name LIKE 'QA-PR%')
+ORDER BY r.created_at;
+
+-- E4. Users (staff and delivery partners), with their work.
+SELECT u.id, u.name, u.email, u.system_role, u.role AS legacy_role, rl.name AS role_name, u.is_active, u.last_login,
+       (SELECT count(*) FROM sales_orders s WHERE s.created_by = u.id OR s.salesperson_id = u.id) AS orders,
+       (SELECT count(*) FROM deliveries d WHERE d.delivery_partner_id = u.id) AS deliveries_as_partner,
+       (SELECT count(*) FROM delivery_collections k WHERE k.delivery_partner_id = u.id) AS collections,
+       (SELECT count(*) FROM customer_payments p WHERE p.collected_by_user_id = u.id) AS payments_collected,
+       (SELECT count(*) FROM vehicle_loadings v WHERE v.delivery_partner_id = u.id) AS vehicle_loadings,
+       (SELECT count(*) FROM delivery_day_ends e WHERE e.delivery_partner_id = u.id) AS day_ends,
+       (SELECT count(*) FROM expenses e WHERE e.submitted_by = u.id) AS expenses,
+       (SELECT count(*) FROM leaves l WHERE l.user_id = u.id) AS leaves
+FROM users u LEFT JOIN roles rl ON rl.id = u.role_id
+WHERE u.organization_id = '20ddc7f5-225f-46dc-af7d-5cd25228dd74'
+  AND (u.name LIKE 'QA-TEST%' OR u.name LIKE 'QA-PR%' OR rl.name LIKE 'QA-TEST%' OR rl.name LIKE 'QA-PR%')
+ORDER BY u.system_role, u.name;
+
+-- E5. Vehicles, with their deliveries and loads.
+SELECT v.id, v.vehicle_number, v.vehicle_type, v.is_active, v.created_at,
+       (SELECT count(*) FROM deliveries d WHERE d.vehicle_id = v.id) AS deliveries,
+       (SELECT count(*) FROM vehicle_loadings l WHERE l.vehicle_id = v.id) AS loadings
+FROM vehicles v
+WHERE v.organization_id = '20ddc7f5-225f-46dc-af7d-5cd25228dd74' AND (v.vehicle_number LIKE 'QA-TEST%' OR v.vehicle_number LIKE 'QA-PR%')
+ORDER BY v.created_at;
+
+-- E6. Suppliers, with their purchase documents and payments.
+SELECT s.id, s.name, s.supplier_code, s.created_at,
+       (SELECT count(*) FROM purchase_invoices p WHERE p.supplier_id = s.id) AS purchases,
+       (SELECT count(*) FROM goods_receipt_notes g WHERE g.supplier_id = s.id) AS grns,
+       (SELECT count(*) FROM purchase_returns r WHERE r.supplier_id = s.id) AS purchase_returns,
+       (SELECT count(*) FROM supplier_invoices i WHERE i.supplier_id = s.id) AS supplier_invoices,
+       (SELECT count(*) FROM supplier_payments p WHERE p.supplier_id = s.id) AS supplier_payments,
+       (SELECT count(*) FROM expenses e WHERE e.vendor_id = s.id) AS expenses
+FROM suppliers s
+WHERE s.organization_id = '20ddc7f5-225f-46dc-af7d-5cd25228dd74' AND (s.name LIKE 'QA-TEST%' OR s.name LIKE 'QA-PR%')
+ORDER BY s.created_at;
+
+-- E7. Plans named like QA (platform-wide table; never deleted by this script).
+SELECT pl.id, pl.name, pl.is_active, pl.is_default,
+       (SELECT count(*) FROM organizations o WHERE o.plan_id = pl.id) AS organizations_on_plan
+FROM plans pl WHERE pl.name LIKE 'QA-TEST%' OR pl.name LIKE 'QA-PR%'
+ORDER BY pl.name;
+
+-- E8. Totals per kind (one row each).
+SELECT 'customers' AS kind, count(*) FROM customers WHERE organization_id = '20ddc7f5-225f-46dc-af7d-5cd25228dd74' AND (name LIKE 'QA-TEST%' OR name LIKE 'QA-PR%')
+UNION ALL SELECT 'products', count(*) FROM products WHERE organization_id = '20ddc7f5-225f-46dc-af7d-5cd25228dd74' AND (name LIKE 'QA-TEST%' OR name LIKE 'QA-PR%')
+UNION ALL SELECT 'roles', count(*) FROM roles WHERE organization_id = '20ddc7f5-225f-46dc-af7d-5cd25228dd74' AND (name LIKE 'QA-TEST%' OR name LIKE 'QA-PR%')
+UNION ALL SELECT 'users', count(*) FROM users WHERE organization_id = '20ddc7f5-225f-46dc-af7d-5cd25228dd74' AND (name LIKE 'QA-TEST%' OR name LIKE 'QA-PR%')
+UNION ALL SELECT 'vehicles', count(*) FROM vehicles WHERE organization_id = '20ddc7f5-225f-46dc-af7d-5cd25228dd74' AND (vehicle_number LIKE 'QA-TEST%' OR vehicle_number LIKE 'QA-PR%')
+UNION ALL SELECT 'suppliers', count(*) FROM suppliers WHERE organization_id = '20ddc7f5-225f-46dc-af7d-5cd25228dd74' AND (name LIKE 'QA-TEST%' OR name LIKE 'QA-PR%')
+UNION ALL SELECT 'plans (platform)', count(*) FROM plans WHERE name LIKE 'QA-TEST%' OR name LIKE 'QA-PR%';
