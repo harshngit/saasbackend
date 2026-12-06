@@ -24,6 +24,7 @@ from app.models import (
     User,
 )
 from app.core.text_rules import code_key, name_key
+from app.services import variant_levels
 from app.services import numbering_service, lookup_service, catalog_hierarchy_service, org_service
 from app.models.catalog_hierarchy import SupplierBrand
 from app.models.subcategory_variant import SubcategoryVariant
@@ -188,7 +189,9 @@ def _validate_product_type(db: Session, org_id: str, product_type: str | None) -
 def _variant_columns(variant: dict) -> dict:
     """A VariantIn dump as ProductVariant column values: the nested pricing object is
     flattened (selling_price is the `price` column) and the internal id is dropped."""
-    fields = {k: v for k, v in variant.items() if k not in ("id", "pricing")}
+    from app.services import variant_levels
+    # Stock levels are not ORM columns: written separately (variant_levels.write).
+    fields, _levels = variant_levels.split({k: v for k, v in variant.items() if k not in ("id", "pricing")})
     for key, value in (variant.get("pricing") or {}).items():
         if key == "selling_price":
             if value is not None:
@@ -462,6 +465,8 @@ def create_product(
     try:
         db.add(product)
         db.flush()
+        for variant, sent in zip(product.variations, variations):
+            variant_levels.write(db, variant.id, variant_levels.split(sent)[1])
         _post_opening_stock(db, org_id, product, user.id)
         _post_variant_opening_stock(db, org_id, product, product.variations, user.id)
         db.commit()
@@ -903,6 +908,7 @@ def update_product(
     # payload is left alone. Editing a product must not silently delete a variant that
     # inventory, reservations, orders, deliveries, invoices or serial/batch records
     # already point at -- deleting one is its own explicit, guarded action below.
+    level_writes: list = []
     if variations is not None:
         seen_ids: set[str] = set()
         new_variants_list: list[ProductVariant] = []
@@ -922,6 +928,7 @@ def update_product(
                 # stock (checked unchanged above) is never written from here.
                 columns = _variant_columns(v)
                 columns.pop("inventory", None)
+                level_writes.append((variant, variant_levels.split(v)[1]))
                 old_sku, old_name = code_key(variant.sku), name_key(variant.name)
                 for key, val in columns.items():
                     setattr(variant, key, val)
@@ -931,6 +938,7 @@ def update_product(
             else:
                 # Create new variant (new UUID, next VAR code) and attach to the product
                 variant = _new_variant(db, org_id, _variant_columns(v), product_id=product.id)
+                level_writes.append((variant, variant_levels.split(v)[1]))
                 new_variants_list.append(variant)
                 created_variants.append(variant)
                 touched_variants.append(variant)
@@ -951,6 +959,10 @@ def update_product(
         if created_variants:
             db.flush()
             _post_variant_opening_stock(db, org_id, product, created_variants, user.id)
+        if level_writes:
+            db.flush()
+            for variant, sent in level_writes:
+                variant_levels.write(db, variant.id, sent)
         db.commit()
     except IntegrityError as exc:
         db.rollback()

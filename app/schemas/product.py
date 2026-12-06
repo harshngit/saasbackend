@@ -60,6 +60,11 @@ class VariantIn(BaseModel):
     pricing: VariantPricingIn | None = None
     inventory: int = Field(default=0, ge=0, le=PG_INT_MAX)
     image_url: str | None = None
+    # Per-variant stock levels (optional; stored once alembic/pending/variant_stock_levels.sql ran).
+    minimum_stock_level: int | None = Field(default=None, ge=0, le=PG_INT_MAX)
+    maximum_stock_level: int | None = Field(default=None, ge=0, le=PG_INT_MAX)
+    reorder_level: int | None = Field(default=None, ge=0, le=PG_INT_MAX)
+    reorder_quantity: int | None = Field(default=None, ge=0, le=PG_INT_MAX)
 
     @field_validator("name")
     @classmethod
@@ -95,6 +100,25 @@ class VariantOut(BaseModel):
     pricing: VariantPricingOut | None = None
     inventory: int
     image_url: str | None = None
+    minimum_stock_level: int | None = None
+    maximum_stock_level: int | None = None
+    reorder_level: int | None = None
+    reorder_quantity: int | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _stock_levels(cls, data: object) -> object:
+        """From a ProductVariant row: the stock levels are not ORM columns (they are added by
+        alembic/pending/variant_stock_levels.sql); read them only when the columns exist."""
+        from app.models import ProductVariant
+        from app.services import variant_levels
+        if not isinstance(data, ProductVariant):
+            return data
+        from sqlalchemy.orm import object_session
+        out = {name: getattr(data, name) for name in cls.model_fields
+               if name not in variant_levels.LEVEL_FIELDS and hasattr(data, name)}
+        out.update(variant_levels.read(object_session(data), data.id) if data.id else {})
+        return out
 
     @model_validator(mode="after")
     def _default_pricing(self) -> "VariantOut":
