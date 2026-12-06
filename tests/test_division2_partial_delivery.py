@@ -23,6 +23,11 @@ sys.path.insert(0, os.path.abspath("."))
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+import os as _os_es, sys as _sys_es  # noqa: E402
+_sys_es.path.insert(0, _os_es.path.dirname(_os_es.path.abspath(__file__)))
+import _enterprise_signup  # noqa: E402  (tests/_enterprise_signup.py: new firms on Enterprise)
+ENTERPRISE_SIGNUPS = True
+_enterprise_signup.on()
 from app.core.database import Base, SessionLocal, engine
 from app.main import app
 from app.models import (

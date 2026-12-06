@@ -18,6 +18,11 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+import os as _os_es, sys as _sys_es  # noqa: E402
+_sys_es.path.insert(0, _os_es.path.dirname(_os_es.path.abspath(__file__)))
+import _enterprise_signup  # noqa: E402  (tests/_enterprise_signup.py: new firms on Enterprise)
+ENTERPRISE_SIGNUPS = True
+_enterprise_signup.on()
 from app.core import notification_types as nt  # noqa: E402
 from app.core.database import Base, SessionLocal, engine  # noqa: E402
 from app.core.files import file_is_referenced  # noqa: E402

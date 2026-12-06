@@ -23,6 +23,11 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, text
+import os as _os_es, sys as _sys_es  # noqa: E402
+_sys_es.path.insert(0, _os_es.path.dirname(_os_es.path.abspath(__file__)))
+import _enterprise_signup  # noqa: E402  (tests/_enterprise_signup.py: new firms on Enterprise)
+ENTERPRISE_SIGNUPS = True
+_enterprise_signup.on()
 from app.main import app
 from app.core.database import Base, SessionLocal, auto_add_missing_columns
 from app.models import Customer, CustomerPayment, Product, ProductPricing, Quotation, SalesOrder, SalesOrderItem
