@@ -2231,7 +2231,40 @@ def reconcile_delivery_collection(
 
     db.commit()
     db.refresh(coll)
-    return _collections_out(db, [coll])[0]
+    out = _collections_out(db, [coll])[0]
+    if not out.allocations and coll.customer_payment_id:
+        _fill_payment_allocations(db, out, coll)
+    return out
+
+
+def _fill_payment_allocations(db: Session, out: DeliveryCollectionOut, coll: DeliveryCollection) -> None:
+    """Response only: an approved collection with no allocation rows of its own (an order-linked
+    collection is allocated by payment_service.record on approval) shows the allocations its
+    receipt actually made -- the payment's allocation rows, or its single invoice link. A
+    payment linked to no invoice keeps []. Nothing is written."""
+    payment = db.get(CustomerPayment, coll.customer_payment_id)
+    if payment is None or payment.organization_id != coll.organization_id:
+        return
+    pairs = [(a.invoice_id, float(a.amount or 0)) for a in (payment.allocations or [])]
+    if not pairs and payment.invoice_id:
+        pairs = [(payment.invoice_id, float(payment.amount or 0))]
+    if not pairs:
+        return
+    invoices = {
+        i.id: i for i in db.query(Invoice).filter(
+            Invoice.organization_id == coll.organization_id, Invoice.id.in_([p[0] for p in pairs]))
+    }
+    out.allocations = [
+        CollectionAllocationOut(
+            invoice_id=inv_id, amount=round(amt, 2),
+            order_id=invoices[inv_id].order_id if inv_id in invoices else None,
+            invoice_number=invoices[inv_id].invoice_number if inv_id in invoices else None,
+        )
+        for inv_id, amt in pairs
+    ]
+    allocated = round(sum(a.amount for a in out.allocations), 2)
+    out.allocated_amount = allocated
+    out.unallocated_amount = round(max(float(out.amount or 0) - allocated, 0.0), 2)
 
 
 @router.post("/collections/{collection_id}/void", response_model=DeliveryCollectionOut)

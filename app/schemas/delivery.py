@@ -567,6 +567,7 @@ class CollectionAllocationOut(BaseModel):
     invoice_id: str
     order_id: str | None = None
     amount: float
+    invoice_number: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -578,6 +579,7 @@ class CollectionAllocationOut(BaseModel):
                     "invoice_id": getattr(data, "invoice_id", None),
                     "order_id": getattr(inv, "order_id", None),
                     "amount": getattr(data, "amount", 0.0),
+                    "invoice_number": getattr(inv, "invoice_number", None),
                 }
         return data
 
