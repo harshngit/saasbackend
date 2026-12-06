@@ -55,6 +55,18 @@ Changes needed before release:
 5. **`response_body` size:** responses here are JSON documents of a few KB. Cap the stored body at
    256 KB. If a response is larger, the row is not stored and a retry runs again; log it.
 
+### Decided fixes (one line each)
+
+1. **Stale `down_revision`:** at release, set it to the output of `alembic heads` on the
+   release branch (today `w1a2b3c4d5e6` on `cloudflare-container`), and keep `_exists()` so a
+   hand-created table makes it a no-op.
+2. **Template vs. actual path:** store the concrete request path (`request.url.path`, e.g.
+   `POST /orders/<id>/payments`) in `endpoint`, never the route template.
+3. **Stuck `in_progress`:** a row `in_progress` for more than 60 s is abandoned, and the next
+   request with that key claims it (`UPDATE ... WHERE state = 'in_progress' AND created_at < now() - interval '60 seconds'`).
+4. **Response size cap:** store `response_body` only if it is at most 256 KB; a larger
+   response is not stored (the row is deleted), so a retry runs again. Log it.
+
 ## 4. Endpoints (first wave)
 
 | Endpoint | Why |
