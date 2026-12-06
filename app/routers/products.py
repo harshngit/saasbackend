@@ -1,3 +1,4 @@
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -296,17 +297,36 @@ def _product_in_use(db: Session, product_id: str) -> list[str]:
 
 
 DUPLICATE_SKU = "A product with this SKU already exists"
+# Partial unique index alembic/pending/sku_unique_index.sql creates on
+# (organization_id, lower(regexp_replace(sku, '\s', '', 'g'))): the backstop for two
+# requests racing past _check_sku_unique. Its violation is answered with the same 409.
+SKU_UNIQUE_INDEX = "ux_products_org_sku_norm"
+
+
+def sku_key(sku: str | None) -> str:
+    """The product SKU comparison key: lower case with EVERY whitespace removed, so
+    "AB 12", " ab12 " and "AB12" are the same SKU. Matches the unique index expression.
+    The stored SKU is kept exactly as sent (only trimmed, as before)."""
+    return re.sub(r"\s", "", sku or "").lower()
+
+
+def _is_sku_conflict(exc: IntegrityError) -> bool:
+    return SKU_UNIQUE_INDEX in str(getattr(exc, "orig", None) or exc)
 
 
 def _check_sku_unique(db: Session, org_id: str, sku: str | None, exclude_id: str | None = None) -> None:
-    """SKU is unique per organization: compared trimmed and case-insensitively; an empty /
-    blank SKU is not checked. `exclude_id` lets a product keep its own SKU on update."""
+    """A product's SKU is unique per organization, compared ignoring case and ALL whitespace
+    (leading, trailing and inside). An empty / blank SKU is never a duplicate. `exclude_id`
+    lets a product keep its own SKU on update. Another firm may use the same SKU.
+    Variant SKUs are not judged here (their rules are in _check_catalog_identity, unchanged)."""
     from sqlalchemy import func as _f
-    norm = (sku or "").strip().lower()
+    norm = sku_key(sku)
     if not norm:
         return
-    q = db.query(Product.id).filter(Product.organization_id == org_id,
-                                    _f.lower(_f.trim(Product.sku)) == norm)
+    q = db.query(Product.id).filter(
+        Product.organization_id == org_id,
+        _f.lower(_f.regexp_replace(Product.sku, r"\s", "", "g")) == norm,
+    )
     if exclude_id is not None:
         q = q.filter(Product.id != exclude_id)
     if q.first() is not None:
@@ -439,11 +459,17 @@ def create_product(
     _mirror_tax_inclusive(product)
     org_service.lock_org(db, org_id)
     _check_catalog_identity(db, org_id, product, True, list(product.variations))
-    db.add(product)
-    db.flush()
-    _post_opening_stock(db, org_id, product, user.id)
-    _post_variant_opening_stock(db, org_id, product, product.variations, user.id)
-    db.commit()
+    try:
+        db.add(product)
+        db.flush()
+        _post_opening_stock(db, org_id, product, user.id)
+        _post_variant_opening_stock(db, org_id, product, product.variations, user.id)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if _is_sku_conflict(exc):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=DUPLICATE_SKU) from exc
+        raise
     db.refresh(product)
     return product
 
@@ -921,11 +947,16 @@ def update_product(
         org_service.lock_org(db, org_id)
         base_changed = "sku" in data and code_key(data["sku"]) != code_key(original_sku)
         _check_catalog_identity(db, org_id, product, base_changed, touched_variants)
-    if created_variants:
-        db.flush()
-        _post_variant_opening_stock(db, org_id, product, created_variants, user.id)
-
-    db.commit()
+    try:
+        if created_variants:
+            db.flush()
+            _post_variant_opening_stock(db, org_id, product, created_variants, user.id)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if _is_sku_conflict(exc):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=DUPLICATE_SKU) from exc
+        raise
     db.refresh(product)
     return product
 
