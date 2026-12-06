@@ -1,10 +1,11 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
-from sqlalchemy import or_
+from sqlalchemy import and_, case, func, or_
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.deps import require_entitlement, require_permission, require_unlocked_org
+from app.core import business_time
 from app.core.files import save_upload
 from app.core.excel_import import ImportSummaryOut
 from app.services.purchase_import_service import get_purchase_template, import_purchases_from_file
@@ -275,26 +276,25 @@ PURCHASE_SORTABLE_FIELDS = {
 }
 
 
-@router.get("", response_model=PaginatedResponse[PurchaseOut])
-def list_purchases(
-    user: User = Depends(_view),
-    supplier_id: str | None = Query(default=None),
-    status_filter: str | None = Query(default=None, alias="status"),
-    payment_status: str | None = Query(default=None),
-    purchase_type: str | None = Query(default=None),
-    receiving_status: str | None = Query(default=None),
-    warehouse_id: str | None = Query(default=None),
-    cost_center_id: str | None = Query(default=None),
-    project_id: str | None = Query(default=None),
-    tag: str | None = Query(default=None),
-    search: str | None = Query(default=None, description="matches invoice_number, purchase_number, or reference_number"),
-    page: int = Query(default=1, ge=1, description="Page number (1-indexed)"),
-    page_size: int = Query(default=10, ge=1, le=100, description="Items per page (default 10)"),
-    sort_by: str | None = Query(default=None, description="Field to sort by"),
-    sort_order: str | None = Query(default=None, description="Sort order: asc or desc"),
-    db: Session = Depends(get_db),
-) -> PaginatedResponse[PurchaseOut]:
-    org_id = _org_id(user)
+def _purchases_query(
+    db: Session,
+    org_id: str,
+    *,
+    supplier_id: str | None = None,
+    status_filter: str | None = None,
+    payment_status: str | None = None,
+    purchase_type: str | None = None,
+    receiving_status: str | None = None,
+    warehouse_id: str | None = None,
+    cost_center_id: str | None = None,
+    project_id: str | None = None,
+    tag: str | None = None,
+    search: str | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+):
+    """The purchases GET /purchases lists and GET /purchases/summary totals -- one set of
+    filters, so the summary always adds up to what the list shows (all pages)."""
     q = db.query(PurchaseInvoice).filter(PurchaseInvoice.organization_id == org_id)
     if supplier_id:
         q = q.filter(PurchaseInvoice.supplier_id == supplier_id)
@@ -327,6 +327,52 @@ def list_purchases(
                 PurchaseInvoice.reference_number.ilike(s),
             )
         )
+    if date_from or date_to:
+        if date_from and date_to and date_from > date_to:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail="date_from must not be after date_to")
+        # Organization-local calendar days, both inclusive, on the purchase date (the creation
+        # time when no purchase date was entered) -- the same rule as GET /orders.
+        tz = business_time.org_timezone(db, org_id)
+        purchase_day = func.coalesce(PurchaseInvoice.purchase_date, PurchaseInvoice.created_at)
+        if date_from:
+            q = q.filter(purchase_day >= business_time.day_start(date_from, tz))
+        if date_to:
+            q = q.filter(purchase_day <= business_time.day_end(date_to, tz))
+    return q
+
+
+_PURCHASE_DATE_DOC = "YYYY-MM-DD, inclusive, on the purchase date, in the firm's business timezone"
+
+
+@router.get("", response_model=PaginatedResponse[PurchaseOut])
+def list_purchases(
+    user: User = Depends(_view),
+    supplier_id: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    payment_status: str | None = Query(default=None),
+    purchase_type: str | None = Query(default=None),
+    receiving_status: str | None = Query(default=None),
+    warehouse_id: str | None = Query(default=None),
+    cost_center_id: str | None = Query(default=None),
+    project_id: str | None = Query(default=None),
+    tag: str | None = Query(default=None),
+    search: str | None = Query(default=None, description="matches invoice_number, purchase_number, or reference_number"),
+    page: int = Query(default=1, ge=1, description="Page number (1-indexed)"),
+    page_size: int = Query(default=10, ge=1, le=100, description="Items per page (default 10)"),
+    sort_by: str | None = Query(default=None, description="Field to sort by"),
+    sort_order: str | None = Query(default=None, description="Sort order: asc or desc"),
+    date_from: date | None = Query(default=None, description=_PURCHASE_DATE_DOC),
+    date_to: date | None = Query(default=None, description=_PURCHASE_DATE_DOC),
+    db: Session = Depends(get_db),
+) -> PaginatedResponse[PurchaseOut]:
+    org_id = _org_id(user)
+    q = _purchases_query(
+        db, org_id, supplier_id=supplier_id, status_filter=status_filter, payment_status=payment_status,
+        purchase_type=purchase_type, receiving_status=receiving_status, warehouse_id=warehouse_id,
+        cost_center_id=cost_center_id, project_id=project_id, tag=tag, search=search,
+        date_from=date_from, date_to=date_to,
+    )
     q = apply_sorting(
         q,
         sort_by=sort_by,
@@ -343,6 +389,70 @@ def list_purchases(
         page_size=page_size,
         total_pages=total_pages,
     )
+
+
+# Purchases that are not waiting for goods: never confirmed, called off, or closed.
+_NOT_AWAITING_GOODS = ("draft", "cancelled", "closed")
+
+
+@router.get("/summary")
+def purchases_summary(
+    user: User = Depends(_view),
+    supplier_id: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    payment_status: str | None = Query(default=None),
+    purchase_type: str | None = Query(default=None),
+    receiving_status: str | None = Query(default=None),
+    warehouse_id: str | None = Query(default=None),
+    cost_center_id: str | None = Query(default=None),
+    project_id: str | None = Query(default=None),
+    tag: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    date_from: date | None = Query(default=None, description=_PURCHASE_DATE_DOC),
+    date_to: date | None = Query(default=None, description=_PURCHASE_DATE_DOC),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Totals of every purchase GET /purchases would list with the same filters (all pages).
+
+    - `count`: purchases matched (= the list's `total`).
+    - `total_value`: sum of `total`, cancelled purchases excluded.
+    - `outstanding`: what is still to be paid, sum of max(total - amount_paid, 0), cancelled
+      excluded.
+    - `pending_receipts`: purchases still waiting for goods -- not fully received and not
+      draft / cancelled / closed; `pending_receipts_value` is their total.
+    """
+    org_id = _org_id(user)
+    q = _purchases_query(
+        db, org_id, supplier_id=supplier_id, status_filter=status_filter, payment_status=payment_status,
+        purchase_type=purchase_type, receiving_status=receiving_status, warehouse_id=warehouse_id,
+        cost_center_id=cost_center_id, project_id=project_id, tag=tag, search=search,
+        date_from=date_from, date_to=date_to,
+    )
+    sub = q.with_entities(
+        PurchaseInvoice.status.label("status"),
+        PurchaseInvoice.receiving_status.label("receiving_status"),
+        PurchaseInvoice.total.label("total"),
+        PurchaseInvoice.amount_paid.label("amount_paid"),
+    ).subquery()
+    live = sub.c.status != "cancelled"
+    awaiting = and_(sub.c.status.notin_(_NOT_AWAITING_GOODS),
+                    func.coalesce(sub.c.receiving_status, "not_received") != "fully_received")
+    row = db.query(
+        func.count(),
+        func.coalesce(func.sum(case((live, sub.c.total), else_=0.0)), 0.0),
+        func.coalesce(func.sum(case((live, func.greatest(sub.c.total - func.coalesce(sub.c.amount_paid, 0.0), 0.0)),
+                                    else_=0.0)), 0.0),
+        func.coalesce(func.sum(case((awaiting, 1), else_=0)), 0),
+        func.coalesce(func.sum(case((awaiting, sub.c.total), else_=0.0)), 0.0),
+    ).select_from(sub).one()
+    count, total_value, outstanding, pending, pending_value = row
+    return {
+        "count": int(count or 0),
+        "total_value": round(float(total_value or 0), 2),
+        "outstanding": round(float(outstanding or 0), 2),
+        "pending_receipts": int(pending or 0),
+        "pending_receipts_value": round(float(pending_value or 0), 2),
+    }
 
 
 @router.get("/{id}", response_model=PurchaseOut)

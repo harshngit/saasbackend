@@ -4018,6 +4018,10 @@ def _balance_sheet(db: Session, org_id: str, df: datetime | None, dt: datetime |
     unsupported_categories.append("Automatic tax liability reconciliation against external GST portals is not configured.")
 
     all_rows = asset_rows + liability_rows + equity_rows
+    if status_val == "unconfigured":
+        # Nothing has ever been posted: the account rows would all be zero. Send none, so
+        # the screen shows its "not configured" message instead of a table of zeros.
+        all_rows = []
 
     if search:
         s = search.lower()
@@ -4043,6 +4047,7 @@ def _balance_sheet(db: Session, org_id: str, df: datetime | None, dt: datetime |
         "unposted_operational_count": unposted_operational_count,
         "total_posted_entries": total_posted_entries,
         "account_count": len(all_rows),
+        "is_unconfigured": status_val == "unconfigured",
     }
 
     paged_rows, pagination = _paginate(all_rows, page, page_size)
