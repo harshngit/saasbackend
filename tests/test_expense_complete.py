@@ -34,6 +34,11 @@ def check(description: str, condition: bool):
         failed_count += 1
 
 
+def _items(body):
+    """GET /expenses is paginated ({"items": [...], "total": ...}); older code returned a bare list."""
+    return body["items"] if isinstance(body, dict) and "items" in body else body
+
+
 def register_org(name_prefix: str = "Expense Firm"):
     email = f"admin_{uuid.uuid4().hex[:8]}@example.com"
     r = client.post("/auth/register", json={
@@ -52,6 +57,12 @@ def register_org(name_prefix: str = "Expense Firm"):
     try:
         user = db.query(User).filter(User.email == email).first()
         org_id = user.organization_id
+        # A new firm starts on the trial plan (1 user, no Roles / Employee features); this suite
+        # needs GET /roles and a second user (TEST 8), so put the firm on Enterprise.
+        from app.models import Organization, Plan
+        db.query(Organization).filter(Organization.id == org_id).update(
+            {"plan_id": db.query(Plan).filter(Plan.name == "Enterprise").one().id})
+        db.commit()
     finally:
         db.close()
 
@@ -390,11 +401,11 @@ check("Attaching foreign organization vendor is rejected with HTTP 400", res_cro
 print("\n--- TEST 10: List Filters ---")
 res_filter_v = client.get(f"/expenses?vendor_id={supplier1_id}", headers=headers)
 check("Filter by vendor_id returns 200", res_filter_v.status_code == 200)
-check("Filtered list contains vendor expenses", all(e["vendor_id"] == supplier1_id for e in res_filter_v.json()))
+check("Filtered list contains vendor expenses", all(e["vendor_id"] == supplier1_id for e in _items(res_filter_v.json())))
 
 res_filter_br = client.get("/expenses?branch_id=BR-MUMBAI-01", headers=headers)
 check("Filter by branch_id returns 200", res_filter_br.status_code == 200)
-check("Filtered list contains branch expenses", any(e["branch_id"] == "BR-MUMBAI-01" for e in res_filter_br.json()))
+check("Filtered list contains branch expenses", any(e["branch_id"] == "BR-MUMBAI-01" for e in _items(res_filter_br.json())))
 
 # --- TEST 11: DELETE EXPENSE ---
 print("\n--- TEST 11: Delete Expense ---")
@@ -505,15 +516,15 @@ check("Admin submits Software subscription expense (HTTP 201)", admin_exp2.statu
 
 # 12G: Data Scoping verification
 # Delivery partner only sees their own 2 expenses
-dp_list = client.get("/expenses", headers=dp_headers).json()
+dp_list = _items(client.get("/expenses", headers=dp_headers).json())
 check("Delivery Partner sees only their own expenses", len(dp_list) == 2 and all(e["submitted_by"] == dp_user_id for e in dp_list))
 
 # Sales officer only sees their own 2 expenses
-so_list = client.get("/expenses", headers=so_headers).json()
+so_list = _items(client.get("/expenses", headers=so_headers).json())
 check("Sales Officer sees only their own expenses", len(so_list) == 2 and all(e["submitted_by"] == so_user_id for e in so_list))
 
 # Accountant sees all expenses across the organization
-acc_list = client.get("/expenses", headers=acc_headers).json()
+acc_list = _items(client.get("/expenses", headers=acc_headers).json())
 check("Accountant sees all org expenses", len(acc_list) >= 6)
 
 # 12H: Approval / Rejection permissions
