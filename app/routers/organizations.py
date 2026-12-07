@@ -179,6 +179,18 @@ def get_company_settings(
     return CompanySettingsOut(business_type=None, financial_year=None, **keep)
 
 
+def _check_receipt_banner(db: Session, org_id: str, reference: str) -> None:
+    """The Receipt Banner must be an image file of this firm (any size: the receipt PDF fits it
+    to 1200 x 600, 2 : 1). 422 otherwise, so a bad upload is caught at save, not on a receipt."""
+    from app.core.whatsapp_pdf import fit_banner
+    from app.routers.invoices import _resolve_file_reference
+    if fit_banner(_resolve_file_reference(db, org_id, reference)) is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Receipt banner must be an image uploaded for this company (PNG, JPG or WebP)",
+        )
+
+
 @router.put("/settings", dependencies=[Depends(require_unlocked_org)], response_model=CompanySettingsOut)
 def update_company_settings(
     payload: CompanySettingsUpdate,
@@ -192,6 +204,8 @@ def update_company_settings(
     """
     org = _admin_org(admin, db)
     changes = payload.model_dump(exclude_unset=True)
+    if changes.get("receipt_banner_url"):
+        _check_receipt_banner(db, org.id, changes["receipt_banner_url"])
     for field, value in changes.items():
         if isinstance(value, CompanyStatus):
             value = value.value

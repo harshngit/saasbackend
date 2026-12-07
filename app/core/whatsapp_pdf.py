@@ -67,6 +67,50 @@ def money(value: float | int | None, decimals: bool = True) -> str:
     return f"{sign}₹{whole}.{frac}"
 
 
+# Receipt banner (Company Branding > Receipt Banner). Whatever the company uploads is fitted
+# to ONE fixed shape here: scaled to cover 1200 x 600 px (2 : 1) and centre-cropped, then
+# printed edge to edge across the top of the receipt.
+BANNER_PX = (1200, 600)
+BANNER_H = PAGE_W * BANNER_PX[1] / BANNER_PX[0]   # mm on the page (60 mm)
+
+
+def fit_banner(data: bytes | None) -> bytes | None:
+    """The company's banner image as a 1200 x 600 JPEG (cover + centre crop), or None when
+    it is missing or not an image -- the receipt then prints without a banner."""
+    if not data:
+        return None
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(data)) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode in ("RGBA", "LA", "P"):
+                img = img.convert("RGBA")
+                flat = Image.new("RGB", img.size, (255, 255, 255))
+                flat.paste(img, mask=img.split()[-1])
+                img = flat
+            else:
+                img = img.convert("RGB")
+            fitted = ImageOps.fit(img, BANNER_PX, method=Image.LANCZOS, centering=(0.5, 0.5))
+            out = io.BytesIO()
+            fitted.save(out, format="JPEG", quality=88, optimize=True)
+            return out.getvalue()
+    except Exception:  # noqa: BLE001 -- a bad upload must never stop the receipt
+        return None
+
+
+def _banner(pdf: "_Pdf", data: bytes) -> float:
+    """Banner across the top, with a torn-paper (zigzag) lower edge. Returns its height."""
+    pdf.image(io.BytesIO(data), x=0, y=0, w=PAGE_W, h=BANNER_H)
+    tooth_w, tooth_h = 3.0, 1.6
+    pdf.set_fill_color(255, 255, 255)
+    x = 0.0
+    while x < PAGE_W:
+        pdf.polygon([(x, BANNER_H + 0.05), (x + tooth_w / 2, BANNER_H - tooth_h), (x + tooth_w, BANNER_H + 0.05)],
+                    style="F")
+        x += tooth_w
+    return BANNER_H
+
+
 class _Pdf(FPDF):
     def __init__(self, height: float) -> None:
         super().__init__(unit="mm", format=(PAGE_W, height))
@@ -166,6 +210,8 @@ def _text_lines(pdf: _Pdf, text: str, width: float) -> list[str]:
 def _render(doc: dict, height: float) -> tuple[_Pdf, float]:
     pdf = _Pdf(height)
     y = MARGIN + 2
+    if doc.get("banner"):
+        y = _banner(pdf, doc["banner"]) + 4
 
     # Title (+ store name on the bill, as in the sample)
     pdf.set_y(y)
