@@ -523,6 +523,20 @@ def build_invoice(db: Session, order, invoice) -> tuple[bytes, dict, str]:  # no
     return content, values, f"Invoice-{safe}.pdf"
 
 
+def _receipt_banner(db: Session, org_id: str) -> bytes | None:
+    """The company's own Receipt Banner (Company Branding), fitted to the receipt's fixed banner
+    size. None when the company has not set one -- the receipt is then drawn without a banner;
+    no default banner is ever used."""
+    from app.core.whatsapp_pdf import fit_banner
+    from app.models import Organization
+    from app.routers.invoices import _resolve_file_reference
+    org = db.get(Organization, org_id)
+    ref = org.receipt_banner_url if org is not None else None
+    if not ref:
+        return None
+    return fit_banner(_resolve_file_reference(db, org_id, ref))
+
+
 def build_receipt(db: Session, order, payment) -> tuple[dict, dict, str]:  # noqa: ANN001
     """(PDF doc, template values, file name) for one payment, with the balance after it."""
     total = round(float(order.total or 0), 2)
@@ -548,6 +562,7 @@ def build_receipt(db: Session, order, payment) -> tuple[dict, dict, str]:  # noq
         "total": total,
         "payment_summary": summary,
         "keep_note": "Please keep this receipt for your records.",
+        "banner": _receipt_banner(db, order.organization_id),
     }
     suffix = f"-{payment.receipt_number}" if payment.receipt_number else ""
     return doc, values, f"Receipt-{order.order_number}{suffix}.pdf"

@@ -179,6 +179,22 @@ class Organization(Base):
     # app.core.workflow.invoice_settings() for the defaults.
     invoice_template_settings: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
 
+    # Company Branding > Receipt Banner: the image printed across the top of the customer
+    # payment receipt PDF. Kept inside invoice_template_settings (document branding JSON), so
+    # it needs no new column; exposed as a plain field on the company settings API.
+    @property
+    def receipt_banner_url(self) -> str | None:
+        return (self.invoice_template_settings or {}).get("receipt_banner_url") or None
+
+    @receipt_banner_url.setter
+    def receipt_banner_url(self, value: str | None) -> None:
+        settings = dict(self.invoice_template_settings or {})
+        if value:
+            settings["receipt_banner_url"] = value
+        else:
+            settings.pop("receipt_banner_url", None)
+        self.invoice_template_settings = settings  # reassign: a JSON column must see a new value
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
 
     users: Mapped[list["User"]] = relationship(  # noqa: F821

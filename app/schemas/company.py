@@ -152,6 +152,8 @@ class CompanySettingsOut(BaseModel):
     stamp_url: str | None = None
     letterhead_url: str | None = None
     banner_url: str | None = None
+    # Printed across the top of the customer payment receipt PDF (any size; the backend fits it).
+    receipt_banner_url: str | None = None
 
     # Digital Payments (Ext)
     payment_qr_url: str | None = None
@@ -211,8 +213,8 @@ class CompanySettingsOut(BaseModel):
     subscription_status: str | None = None
 
     @field_validator(
-        "logo_url", "signature_url", "stamp_url", "letterhead_url", "banner_url", "payment_qr_url",
-        "doc_gst_url", "doc_pan_url", "doc_coi_url", "doc_trade_license_url", "doc_msme_url",
+        "logo_url", "signature_url", "stamp_url", "letterhead_url", "banner_url", "receipt_banner_url",
+        "payment_qr_url", "doc_gst_url", "doc_pan_url", "doc_coi_url", "doc_trade_license_url", "doc_msme_url",
         "doc_fssai_url", "doc_other_url", "auth_person_photo_url", "auth_person_signature_url",
         mode="after",
     )
@@ -313,6 +315,8 @@ class CompanySettingsUpdate(BaseModel):
     stamp_url: str | None = None
     letterhead_url: str | None = None
     banner_url: str | None = None
+    # Printed across the top of the customer payment receipt PDF (any size; the backend fits it).
+    receipt_banner_url: str | None = None
 
     # Digital Payments (Ext)
     payment_qr_url: str | None = Field(
