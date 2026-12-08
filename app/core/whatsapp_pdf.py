@@ -21,7 +21,7 @@ from fpdf.enums import XPos, YPos
 
 _FONT_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts" / "dm-sans"
 _LOGO = Path(__file__).resolve().parent.parent / "assets" / "images" / "beas-suite-logo.png"
-_LOGO_RATIO = 446 / 600    # height / width of the logo file (trimmed to the artwork)
+_LOGO_RATIO = 511 / 600    # height / width of the logo file (600 x 511, trimmed to the artwork)
 _FAMILY = "dmsans"
 
 PAGE_W = 120.0      # mm -- a phone-shaped page, like the samples
