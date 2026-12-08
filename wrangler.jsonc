@@ -16,7 +16,10 @@
     "MSG91_WA_NAMESPACE": "c7ddacff_b771_4f4f_9cb3_a8bc648642f1",
     "MSG91_WA_RECEIPT_BODY_VARS": "customer_name,amount,order_number,payment_date,store_name",
     "MSG91_WA_INVOICE_TEMPLATE": "order_invoice_pdf",
-    "MSG91_WA_INVOICE_BODY_VARS": "customer_name,order_number,store_name,invoice_number"
+    "MSG91_WA_INVOICE_BODY_VARS": "customer_name,order_number,store_name,invoice_number",
+    "MSG91_WA_BILL_TEMPLATE": "order_bill_pdf",
+    "MSG91_WA_BILL_BODY_VARS": "customer_name,paid_amount,order_number,order_date,store_name",
+    "RUN_STARTUP_MIGRATIONS": "false"
   },
 
   "triggers": {
