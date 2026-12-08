@@ -1020,3 +1020,71 @@ def list_subscription_payments(
         sort_by=sort_by,
         sort_order=sort_order,
     )
+
+
+# ------------------------------------------------------------------ one-off schema changes
+
+
+@router.post("/schema/variant-stock-levels")
+def variant_stock_levels_schema(
+    dry_run: bool = Query(True, description="true (default): read-only report, nothing changes."),
+    confirm: str | None = Query(None, description="Must be APPLY, together with dry_run=false, to change the schema."),
+    db: Session = Depends(get_db),
+    current: User = Depends(_super_admin_guard),
+) -> dict:
+    """Add the four per-variant stock-level columns (minimum_stock_level, maximum_stock_level,
+    reorder_level, reorder_quantity) to product_variants. Super Admin only.
+
+    dry_run=true (default): read-only state. dry_run=false&confirm=APPLY: ALTER TABLE ... ADD
+    COLUMN IF NOT EXISTS ... INTEGER in one transaction with a 5 s lock timeout. Idempotent.
+    409 when the app's database role does not own the table (nothing changed). Every call is
+    written to the platform activity log."""
+    from sqlalchemy.exc import DBAPIError
+
+    from app.services import variant_levels, variant_levels_schema as schema
+
+    if db.get_bind().dialect.name != "postgresql":
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "This operation is only available on PostgreSQL")
+
+    def audit(action: str, description: str) -> None:
+        activity_service.record(db, None, current, "platform", "Schema: variant stock levels", description,
+                                entity_type="schema", entity_id=None, action=action)
+        db.commit()
+
+    if dry_run:
+        state = schema.inspect_state(db.connection())
+        db.rollback()
+        audit("dry_run", f"Dry run: columns present {sum(state['columns'].values())}/4, "
+                         f"role is owner: {state['is_owner']}, may alter: {state['can_alter']}")
+        return {"dry_run": True, "applied": False, **state}
+
+    if confirm != "APPLY":
+        audit("apply_refused", "Apply refused: confirm=APPLY was not given")
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            "Pass dry_run=false and confirm=APPLY to change the schema. Nothing was changed.")
+
+    try:
+        result = schema.apply(db.connection())
+        db.commit()
+    except schema.NotOwner as exc:
+        db.rollback()
+        audit("apply_refused", str(exc))
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+    except (DBAPIError, RuntimeError) as exc:
+        db.rollback()
+        orig = getattr(exc, "orig", None)
+        timed_out = "55P03" in (getattr(orig, "sqlstate", None), getattr(orig, "pgcode", None))   # lock_not_available
+        message = ("The product_variants table is busy (lock timeout after 5 s). Nothing was changed; try again."
+                   if timed_out else
+                   f"Schema change failed and was rolled back: {type(getattr(exc, 'orig', exc)).__name__}")
+        audit("apply_failed", message)
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE if timed_out else status.HTTP_500_INTERNAL_SERVER_ERROR,
+                            message) from None
+
+    # This instance uses the columns at once; other instances never cache "missing".
+    variant_levels.reset_cache()
+    variant_levels.available()
+    state = schema.inspect_state(db.connection())
+    db.rollback()
+    audit("apply", f"Applied: created {result['created'] or 'none'}, already present {result['already_present'] or 'none'}")
+    return {"dry_run": False, "applied": True, **result, **state}

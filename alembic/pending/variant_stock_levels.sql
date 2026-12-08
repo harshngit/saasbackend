@@ -1,3 +1,4 @@
+-- Applied via platform-admin endpoint; same DDL (POST /superadmin/schema/variant-stock-levels?dry_run=false&confirm=APPLY).
 -- Product variants: per-variant stock levels (the product already has these four).
 --
 -- NOT LIVE. alembic/pending/ is not scanned by Alembic, and the startup auto-add skips these
