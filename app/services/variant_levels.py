@@ -1,11 +1,11 @@
 """Per-variant stock levels (minimum / maximum / reorder level / reorder quantity).
 
-The four columns are added to product_variants on request by a Super Admin
-(POST /superadmin/schema/variant-stock-levels, app/services/variant_levels_schema.py; the same
-DDL as alembic/pending/variant_stock_levels.sql) -- not by Alembic and not by the startup auto-add. Until they exist, variants
-keep working exactly as before: the values are not written and are returned as null.
-Only a positive answer is cached, so the fields start working as soon as the columns exist,
-without a restart (the endpoint also refreshes this instance's cache)."""
+The four columns exist in production (applied 2026-12-08; the DDL is kept in
+alembic/pending/archive/variant_stock_levels.sql). They are not ORM columns, so a fresh database
+(create_all, a new environment, most test databases) does not have them until that SQL runs.
+The fallback below is kept for those databases: without the columns, variants work exactly as
+before and the four values are returned as null. Only a positive answer is cached, so the fields
+start working as soon as the columns exist, without a restart."""
 
 import sqlalchemy as sa
 

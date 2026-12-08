@@ -60,7 +60,7 @@ class VariantIn(BaseModel):
     pricing: VariantPricingIn | None = None
     inventory: int = Field(default=0, ge=0, le=PG_INT_MAX)
     image_url: str | None = None
-    # Per-variant stock levels (optional; stored once alembic/pending/variant_stock_levels.sql ran).
+    # Per-variant stock levels (optional; columns in alembic/pending/archive/variant_stock_levels.sql).
     minimum_stock_level: int | None = Field(default=None, ge=0, le=PG_INT_MAX)
     maximum_stock_level: int | None = Field(default=None, ge=0, le=PG_INT_MAX)
     reorder_level: int | None = Field(default=None, ge=0, le=PG_INT_MAX)
@@ -109,7 +109,7 @@ class VariantOut(BaseModel):
     @classmethod
     def _stock_levels(cls, data: object) -> object:
         """From a ProductVariant row: the stock levels are not ORM columns (they are added by
-        alembic/pending/variant_stock_levels.sql); read them only when the columns exist."""
+        alembic/pending/archive/variant_stock_levels.sql); read them only when the columns exist."""
         from app.models import ProductVariant
         from app.services import variant_levels
         if not isinstance(data, ProductVariant):

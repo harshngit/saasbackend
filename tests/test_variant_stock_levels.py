@@ -1,5 +1,5 @@
 """Per-variant minimum / maximum / reorder level / reorder quantity: saved on POST and PATCH,
-returned by GET /products/{id}. Before alembic/pending/variant_stock_levels.sql has run (no
+returned by GET /products/{id}. Before alembic/pending/archive/variant_stock_levels.sql has run (no
 columns), variants work exactly as before and the four values come back null."""
 import os
 import sys
@@ -24,7 +24,7 @@ with SessionLocal() as _db:
 
 client = TestClient(app)
 LEVELS = variant_levels.LEVEL_FIELDS
-# What alembic/pending/variant_stock_levels.sql does (run by hand in production).
+# What alembic/pending/archive/variant_stock_levels.sql does (applied in production 2026-12-08).
 with engine.begin() as _conn:
     for _col in LEVELS:
         _conn.execute(text(f"ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS {_col} INTEGER"))
