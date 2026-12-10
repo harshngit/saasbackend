@@ -230,8 +230,16 @@ def test_app_confirm_with_payment(f):
     assert r.status_code == 200, r.text
     assert r.json()["collection"]["amount"] == 30.0 and r.json()["collection"]["status"] == "awaiting_reconciliation"
     assert len(_collections(did)) == 1
-    # A repeat after the delivery is complete is refused as before: still one collection.
-    assert c.post(f"/deliveries/{did}/app/confirm", json=body, headers=f["pauth"]).status_code == 400
+    coll_id = r.json()["collection"]["id"]
+    # An identical repeat (client retry) returns the first result: same collection, no second.
+    again = c.post(f"/deliveries/{did}/app/confirm", json=body, headers=f["pauth"])
+    assert again.status_code == 200, again.text
+    assert again.json()["collection"]["id"] == coll_id and again.json()["internal_status"] == "delivered"
+    assert again.json()["reallocations"] == []
+    assert len(_collections(did)) == 1
+    # A different confirm on the finished delivery is still refused.
+    other = _confirm_body(lines, payment_amount=30, payment_method="cash", notes="again")
+    assert c.post(f"/deliveries/{did}/app/confirm", json=other, headers=f["pauth"]).status_code == 400
     assert len(_collections(did)) == 1
 
 
@@ -252,9 +260,9 @@ def test_pending_collections_count_against_the_confirm_payment(f):
 
 
 def test_retried_app_confirm_does_not_collect_the_same_money_twice(f):
-    """A partial /app/confirm with the full payment, then the app retries (timeout) for the
-    rest: the pending 84 already covers the order, so the retry's payment is refused and
-    nothing of the retry is saved."""
+    """A partial /app/confirm with the full payment. The identical retry (timeout) returns the
+    first collection and hands nothing over again; a genuinely different second hand-over
+    carrying the same 84 is refused (the pending 84 already covers the order) and rolls back."""
     _, did, lines = _soap_delivery(f)
     line = lines[0]["id"]
     first = {"items": [{"delivery_item_id": line, "delivered_quantity": 1}], "payment_amount": 84,
@@ -262,10 +270,36 @@ def test_retried_app_confirm_does_not_collect_the_same_money_twice(f):
     r = c.post(f"/deliveries/{did}/app/confirm", json=first, headers=f["pauth"])
     assert r.status_code == 200, r.text
     assert r.json()["internal_status"] == "partially_delivered" and r.json()["collection"]["amount"] == 84.0
-    retry = {"items": [{"delivery_item_id": line, "delivered_quantity": 1}], "payment_amount": 84,
-             "payment_method": "cash"}
-    r = c.post(f"/deliveries/{did}/app/confirm", json=retry, headers=f["pauth"])
+    coll_id = r.json()["collection"]["id"]
+
+    r = c.post(f"/deliveries/{did}/app/confirm", json=first, headers=f["pauth"])
+    assert r.status_code == 200, r.text
+    assert r.json()["collection"]["id"] == coll_id and r.json()["internal_status"] == "partially_delivered"
+    assert len(_collections(did)) == 1
+    with SessionLocal() as s:
+        d = s.get(Delivery, did)
+        assert d.status == "partially_delivered" and d.delivered_total == 1   # not handed over twice
+
+    second = {"items": [{"delivery_item_id": line, "delivered_quantity": 1}], "payment_amount": 84,
+              "payment_method": "cash", "notes": "rest"}
+    r = c.post(f"/deliveries/{did}/app/confirm", json=second, headers=f["pauth"])
     assert r.status_code == 400 and "exceeds" in r.json()["detail"], r.text
     assert len(_collections(did)) == 1
     with SessionLocal() as s:
-        assert s.get(Delivery, did).status == "partially_delivered"   # the retry's hand-over rolled back
+        assert s.get(Delivery, did).status == "partially_delivered"   # that hand-over rolled back
+
+
+@pytest.mark.parametrize("endpoint", ["confirm", "app/confirm"])
+def test_failed_confirm_ignores_the_payment(f, endpoint):
+    """failed: true hands nothing over: payment_amount / method / proof are ignored, no
+    collection is created and `collection` is null."""
+    _, did, lines = _soap_delivery(f)
+    body = {"items": [], "failed": True, "failure_reason": "Shop closed", "payment_amount": 50,
+            "payment_method": "upi", "payment_proof_url": "https://x.test/p.png"}
+    r = c.post(f"/deliveries/{did}/{endpoint}", json=body, headers=f["pauth"])
+    assert r.status_code == 200, r.text
+    assert r.json()["internal_status"] == "failed" and r.json()["collection"] is None
+    assert _collections(did) == []
+    again = c.post(f"/deliveries/{did}/{endpoint}", json=body, headers=f["pauth"])   # identical retry
+    assert again.status_code == 200 and again.json()["collection"] is None
+    assert _collections(did) == []

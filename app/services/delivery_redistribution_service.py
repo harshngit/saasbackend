@@ -330,24 +330,41 @@ def confirm(
     failed: bool,
     failure_reason: str | None,
     receiver_name: str | None = None,
-) -> list[dict]:
+    replay_check: bool = False,
+) -> list[dict] | None:
     """POST /deliveries/{id}/app/confirm. Does not commit.
 
     `lines` is [{delivery_item_id, delivered_quantity, expected_max}]. Anything
     beyond a line's own remaining quantity is first moved onto it from donor lines
     on the same run, then `delivery_service.confirm()` records the hand-over
     unchanged. Returns the reallocations made.
+
+    With replay_check, an identical retry of the delivery's latest confirm (same content,
+    within delivery_service's retry window) changes nothing and returns None.
     """
     require_own_target(user, delivery)
 
     if failed:
         # Nothing handed over, nothing to move — the ordinary path in full.
-        delivery_service.confirm(
+        applied = delivery_service.confirm(
             db, user, delivery, lines=[], pod_photo_file_ids=pod_photo_file_ids,
             signature_file_id=signature_file_id, notes=notes, failed=True,
-            failure_reason=failure_reason, receiver_name=receiver_name,
+            failure_reason=failure_reason, receiver_name=receiver_name, replay_check=replay_check,
         )
-        return []
+        return [] if applied else None
+
+    # The fingerprint delivery_service.confirm() stores (it never sees expected_max).
+    plain_lines = [
+        {"delivery_item_id": line["delivery_item_id"], "delivered_quantity": line["delivered_quantity"]}
+        for line in lines
+    ]
+    fingerprint = delivery_service.confirm_fingerprint(
+        plain_lines, pod_photo_file_ids, signature_file_id, notes, False, None, receiver_name,
+    ) if replay_check else None
+    # A retry of a confirm that already completed the delivery: answer before the status
+    # check below would refuse it.
+    if fingerprint and delivery.status not in TARGET_STATUSES             and delivery_service._already_confirmed_with(db, delivery, fingerprint):
+        return None
 
     if delivery.status not in TARGET_STATUSES:
         raise HTTPException(
@@ -372,6 +389,10 @@ def confirm(
         loading = None
     else:
         loading = active_loading(db, delivery)
+    # Under the run lock a retry sees the first request's committed history entry: nothing
+    # is moved or handed over twice.
+    if fingerprint and delivery_service._already_confirmed_with(db, delivery, fingerprint):
+        return None
     donor_ids = sorted(_candidate_donor_ids(db, delivery)) if loading is not None else []
     for delivery_id in donor_ids:
         delivery_service.lock_delivery_row(db, delivery_id)
@@ -479,10 +500,7 @@ def confirm(
     db.flush()
     delivery_service.confirm(
         db, user, delivery,
-        lines=[
-            {"delivery_item_id": line["delivery_item_id"], "delivered_quantity": line["delivered_quantity"]}
-            for line in lines
-        ],
+        lines=plain_lines,
         pod_photo_file_ids=pod_photo_file_ids,
         signature_file_id=signature_file_id,
         notes=notes,
