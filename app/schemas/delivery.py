@@ -190,6 +190,17 @@ class DeliveryLineOut(BaseModel):
     uom: str | None = None
     warehouse_available: float | None = None
     weight_kg: float | None = None
+    # Pricing locked on the sales order line (order_item_id), never the product's current
+    # price. Null on a line with no order line behind it (no price is stored for those).
+    sku: str | None = Field(default=None, description="The variant's SKU for a variant line, else the product's")
+    variant_name: str | None = None
+    unit_price: float | None = Field(default=None, description="Order line's unit price, as ordered")
+    discount_percent: float | None = Field(default=None, description="Order line's discount %")
+    tax_rate: float | None = Field(default=None, description="Order line's GST rate %")
+    line_total: float | None = Field(
+        default=None,
+        description="Value before tax for this delivery line's quantity (delivered once confirmed, "
+                    "else planned), at the order line's price and discount -- the order page rule")
 
     @model_validator(mode="after")
     def _fill_remaining(self) -> "DeliveryLineOut":
@@ -403,6 +414,11 @@ class DeliveryConfirm(BaseModel):
                     "failure_reason is required.",
     )
     failure_reason: str | None = Field(default=None, max_length=500)
+    # Optional payment taken at the door. payment_amount > 0 records one customer collection
+    # (awaiting approval) in the same transaction as the confirm; 0 / missing: no collection.
+    payment_amount: float | None = Field(default=None, ge=0, description="Amount collected at hand-over")
+    payment_method: str | None = Field(default=None, description="cash | upi | cheque | bank_transfer | card")
+    payment_proof_url: str | None = Field(default=None, description="Payment proof screenshot URL or file_id")
 
     @model_validator(mode="after")
     def _check(self) -> "DeliveryConfirm":
@@ -497,6 +513,8 @@ class ReallocationOut(BaseModel):
 
 class AppDeliveryConfirmOut(DeliveryOut):
     reallocations: list[ReallocationOut] = Field(default_factory=list)
+    collection: "DeliveryCollectionOut | None" = Field(
+        default=None, description="The collection recorded from payment_amount; null when none was sent")
     delivered_value: float = Field(
         default=0, description="This delivery's delivered units billed at the order lines' "
                                "price, discount and tax — what a delivery invoice would bill")
@@ -819,3 +837,11 @@ class DeliveryBatchLoadResponse(BaseModel):
     results: list[DeliveryBatchLoadItemOut]
 
 
+class DeliveryConfirmOut(DeliveryOut):
+    """POST /deliveries/{id}/confirm: the delivery, plus the collection recorded from
+    payment_amount (null when no payment was sent)."""
+
+    collection: DeliveryCollectionOut | None = None
+
+
+AppDeliveryConfirmOut.model_rebuild()

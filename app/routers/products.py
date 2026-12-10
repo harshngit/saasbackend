@@ -326,10 +326,14 @@ def _check_sku_unique(db: Session, org_id: str, sku: str | None, exclude_id: str
     norm = sku_key(sku)
     if not norm:
         return
-    q = db.query(Product.id).filter(
-        Product.organization_id == org_id,
-        _f.lower(_f.regexp_replace(Product.sku, r"\s", "", "g")) == norm,
-    )
+    if db.get_bind().dialect.name == "postgresql":
+        key = _f.regexp_replace(Product.sku, r"\s", "", "g")
+    else:
+        # SQLite (local dev / script tests) has no regexp_replace: strip the usual whitespace.
+        key = Product.sku
+        for ch in (" ", "\t", "\n", "\r", " "):
+            key = _f.replace(key, ch, "")
+    q = db.query(Product.id).filter(Product.organization_id == org_id, _f.lower(key) == norm)
     if exclude_id is not None:
         q = q.filter(Product.id != exclude_id)
     if q.first() is not None:

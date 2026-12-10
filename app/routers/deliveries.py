@@ -59,6 +59,7 @@ from app.schemas.delivery import (
     DeliverySummaryOut,
     collection_status,
     DeliveryConfirm,
+    DeliveryConfirmOut,
     DeliveryCustomerBrief,
     DeliveryHistoryOut,
     DeliveryNoteOut,
@@ -383,6 +384,12 @@ def _delivery_out(
         var = orm_item.variant if orm_item else None
         line_out.uom = prod.uom if prod and prod.uom else None
         line_out.weight_kg = delivery_service.compute_weight_kg(prod, var)
+        line_out.sku = (var.sku if var is not None else (prod.sku if prod is not None else None)) or None
+        line_out.variant_name = var.name if var is not None else None
+        order_item = ctx.get("order_items", {}).get(orm_item.order_item_id) if orm_item and orm_item.order_item_id else None
+        quantity = line_out.delivered_quantity if line_out.delivered_quantity > 0 else line_out.planned_quantity
+        for key, value in delivery_service.line_pricing(order_item, quantity).items():
+            setattr(line_out, key, value)
         if prod is not None and not prod.inventory_tracking:
             # Track Inventory OFF: no stock figure applies (and none is checked on load).
             line_out.warehouse_available = None
@@ -1103,14 +1110,57 @@ def load_delivery(
     return _delivery_out(db, delivery)
 
 
-@router.post("/{delivery_id}/confirm", response_model=DeliveryOut)
+CONFIRM_COLLECTION_KEY = "collection_id"   # on the confirm's history entry (event_metadata)
+
+
+def _confirm_payment(db: Session, user: User, delivery: Delivery, payload: DeliveryConfirm,
+                     applied: bool) -> DeliveryCollection | None:
+    """The payment sent with a confirm: one collection, awaiting approval, added in the
+    confirm's own transaction by the same code as POST /deliveries/{id}/collections (all of
+    its rules: at most what the order still owes, Day-End open). None when no payment was
+    sent. A replayed confirm (applied=False) creates nothing and returns the collection its
+    first run recorded."""
+    if not payload.payment_amount or payload.payment_amount <= 0:
+        return None
+    db.flush()   # the session does not autoflush: make the confirm's own history entry visible
+    entry = (
+        db.query(DeliveryHistory)
+        .filter(
+            DeliveryHistory.delivery_id == delivery.id,
+            DeliveryHistory.event_type.in_(["delivered", "partially_delivered", "failed"]),
+        )
+        .order_by(DeliveryHistory.created_at.desc(), DeliveryHistory.id.desc())
+        .first()
+    )
+    if not applied:
+        recorded = (entry.event_metadata or {}).get(CONFIRM_COLLECTION_KEY) if entry is not None else None
+        return db.get(DeliveryCollection, recorded) if recorded else None
+    require_collection_create(user=user, db=db)
+    coll = _create_delivery_collection(db, user, delivery, DeliveryCollectionCreate(
+        amount=payload.payment_amount,
+        payment_mode=payload.payment_method or "cash",
+        payment_proof_url=payload.payment_proof_url,
+    ))
+    if entry is not None:
+        entry.event_metadata = {**(entry.event_metadata or {}), CONFIRM_COLLECTION_KEY: coll.id}
+    return coll
+
+
+def _collection_brief(db: Session, coll: DeliveryCollection | None):  # noqa: ANN202
+    if coll is None:
+        return None
+    db.refresh(coll)
+    return _collections_out(db, [coll])[0]
+
+
+@router.post("/{delivery_id}/confirm", response_model=DeliveryConfirmOut)
 def confirm_delivery(
     delivery_id: str,
     payload: DeliveryConfirm,
     user: User = Depends(_edit),
     _unlocked: User = Depends(require_unlocked_org),
     db: Session = Depends(get_db),
-) -> DeliveryOut:
+) -> DeliveryConfirmOut:
     """Record what was actually handed over, with the proof of delivery.
 
     Delivering less than was loaded leaves the rest **on the vehicle** — it is not put
@@ -1123,6 +1173,10 @@ def confirm_delivery(
 
     POD photos and the signature are ordinary uploads: POST /files/upload and send the
     `file_id`s here.
+
+    `payment_amount` > 0 (with `payment_method`, `payment_proof_url`) also records one
+    customer collection, awaiting approval, in the same transaction: if either fails,
+    neither is saved. A repeated identical confirm creates no second collection.
     """
     # Stage timings go to the Server-Timing header and, for a request over 5 s, to one
     # "slow request" log line (app.core.perf).
@@ -1130,7 +1184,7 @@ def confirm_delivery(
         delivery = _owned_delivery(db, delivery_id, user)
     # An identical retry of a confirm already recorded (e.g. sent again after a client
     # timeout) changes nothing and gets the recorded result back with 200.
-    delivery_service.confirm(
+    applied = delivery_service.confirm(
         db, user, delivery,
         lines=[
             {"delivery_item_id": i.delivery_item_id, "delivered_quantity": i.delivered_quantity}
@@ -1144,11 +1198,14 @@ def confirm_delivery(
         receiver_name=payload.receiver_name,
         replay_check=True,
     )
+    with perf.stage("payment"):
+        coll = _confirm_payment(db, user, delivery, payload, applied)
     with perf.stage("commit"):
         db.commit()
     with perf.stage("response"):
         db.refresh(delivery)
-        return _delivery_out(db, delivery)
+        out = _delivery_out(db, delivery)
+        return DeliveryConfirmOut(**out.model_dump(), collection=_collection_brief(db, coll))
 
 
 @router.get("/{delivery_id}/app/delivery-capacity", response_model=DeliveryCapacityOut)
@@ -1207,12 +1264,14 @@ def app_confirm_delivery(
         failure_reason=payload.failure_reason,
         receiver_name=payload.receiver_name,
     )
+    coll = _confirm_payment(db, user, delivery, payload, applied=True)
     db.commit()
     db.refresh(delivery)
     out = _delivery_out(db, delivery)
     return AppDeliveryConfirmOut(
         **out.model_dump(),
         reallocations=reallocations,
+        collection=_collection_brief(db, coll),
         **delivery_redistribution_service.delivered_amounts(db, delivery),
     )
 
@@ -2329,6 +2388,20 @@ def record_delivery_collection(
     delivery = db.get(Delivery, delivery_id)
     if delivery is None or delivery.organization_id != org_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Delivery not found")
+    coll = _create_delivery_collection(db, user, delivery, payload)
+    db.commit()
+    db.refresh(coll)
+    return _collections_out(db, [coll])[0]
+
+
+def _create_delivery_collection(
+    db: Session, user: User, delivery: Delivery, payload: DeliveryCollectionCreate
+) -> DeliveryCollection:
+    """Validate and add one customer collection for a delivery (awaiting approval). Does not
+    commit: POST /deliveries/{id}/collections commits it on its own, a confirm that carries a
+    payment commits it together with the hand-over. Customer, order and delivery come from
+    the delivery, never from the client."""
+    org_id = delivery.organization_id
 
     # Delivery Partner assignment check & tenant/ownership protection
     data_scope = getattr(user.role_detail, "data_scope", "all") if user.role_detail else "all"
@@ -2428,9 +2501,8 @@ def record_delivery_collection(
     collection_dates.apply(db, coll, pay_day)
 
     db.add(coll)
-    db.commit()
-    db.refresh(coll)
-    return _collections_out(db, [coll])[0]
+    db.flush()
+    return coll
 
 
 @router.get("/{delivery_id}/collections", response_model=list[DeliveryCollectionOut])
