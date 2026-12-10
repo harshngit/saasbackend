@@ -233,3 +233,39 @@ def test_app_confirm_with_payment(f):
     # A repeat after the delivery is complete is refused as before: still one collection.
     assert c.post(f"/deliveries/{did}/app/confirm", json=body, headers=f["pauth"]).status_code == 400
     assert len(_collections(did)) == 1
+
+
+def test_pending_collections_count_against_the_confirm_payment(f):
+    """Collections already recorded for the order but still awaiting approval reduce what a
+    confirm can take: order 84 (2 x 40 + 5% GST), 60 already collected and pending -> 24 left."""
+    _, did, lines = _soap_delivery(f)
+    r = c.post(f"/deliveries/{did}/collections", json={"amount": 60, "payment_mode": "cash"}, headers=f["pauth"])
+    assert r.status_code == 201, r.text
+    r = c.post(f"/deliveries/{did}/confirm", json=_confirm_body(lines, payment_amount=30), headers=f["pauth"])
+    assert r.status_code == 400 and "exceeds" in r.json()["detail"]
+    assert len(_collections(did)) == 1
+    with SessionLocal() as s:
+        assert s.get(Delivery, did).status == "in_transit"
+    r = c.post(f"/deliveries/{did}/confirm", json=_confirm_body(lines, payment_amount=24), headers=f["pauth"])
+    assert r.status_code == 200, r.text
+    assert sorted(x.amount for x in _collections(did)) == [24.0, 60.0]
+
+
+def test_retried_app_confirm_does_not_collect_the_same_money_twice(f):
+    """A partial /app/confirm with the full payment, then the app retries (timeout) for the
+    rest: the pending 84 already covers the order, so the retry's payment is refused and
+    nothing of the retry is saved."""
+    _, did, lines = _soap_delivery(f)
+    line = lines[0]["id"]
+    first = {"items": [{"delivery_item_id": line, "delivered_quantity": 1}], "payment_amount": 84,
+             "payment_method": "cash"}
+    r = c.post(f"/deliveries/{did}/app/confirm", json=first, headers=f["pauth"])
+    assert r.status_code == 200, r.text
+    assert r.json()["internal_status"] == "partially_delivered" and r.json()["collection"]["amount"] == 84.0
+    retry = {"items": [{"delivery_item_id": line, "delivered_quantity": 1}], "payment_amount": 84,
+             "payment_method": "cash"}
+    r = c.post(f"/deliveries/{did}/app/confirm", json=retry, headers=f["pauth"])
+    assert r.status_code == 400 and "exceeds" in r.json()["detail"], r.text
+    assert len(_collections(did)) == 1
+    with SessionLocal() as s:
+        assert s.get(Delivery, did).status == "partially_delivered"   # the retry's hand-over rolled back
