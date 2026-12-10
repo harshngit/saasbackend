@@ -1357,11 +1357,20 @@ def delivery_list_context(db: Session, deliveries: list[Delivery]) -> dict:
     whole page at once -- a fixed number of queries however many deliveries (and lines)
     the page holds. Rows loaded here stay in the session, so the db.get() calls made
     while building each response are answered without a query."""
-    ctx: dict = {"order_invoices": {}, "delivery_invoices": {}, "stock": {}, "order_reservations": {}}
+    ctx: dict = {"order_invoices": {}, "delivery_invoices": {}, "stock": {}, "order_reservations": {},
+                 "order_items": {}}
     if not deliveries:
         return ctx
     keep = ctx["_keep"] = []  # strong references: the session's identity map is weak
     delivery_ids = [d.id for d in deliveries]
+
+    # The order lines behind every delivery line (their locked prices), in one query.
+    order_item_ids = {i.order_item_id for d in deliveries for i in (d.items or []) if i.order_item_id}
+    if order_item_ids:
+        ctx["order_items"] = {
+            oi.id: oi for oi in db.query(SalesOrderItem).options(lazyload("*"))
+            .filter(SalesOrderItem.id.in_(order_item_ids))
+        }
     order_ids = {d.sales_order_id for d in deliveries if d.sales_order_id}
 
     partner_ids = {d.delivery_partner_id for d in deliveries if d.delivery_partner_id}
@@ -1437,3 +1446,27 @@ def sync_delivery_view(db: Session, delivery: Delivery, ctx: dict | None = None)
         },
     }
 
+
+def line_pricing(order_item: SalesOrderItem | None, quantity: float) -> dict:
+    """A delivery line's price fields from its LOCKED order line (never the product's
+    current price): unit price, discount %, GST rate, and the value before tax for
+    `quantity` units -- the order line's own value before tax, pro rata, so a full
+    delivery shows exactly the order page's line total. All null without an order line."""
+    empty = {"unit_price": None, "discount_percent": None, "tax_rate": None, "line_total": None}
+    if order_item is None:
+        return empty
+    ordered = float(order_item.quantity or 0)
+    unit_price = float(order_item.unit_price or 0)
+    discount_percent = order_item.discount_percent
+    if not discount_percent and order_item.discount and ordered and unit_price:
+        # Discount given as an amount: shown as the equivalent percentage.
+        discount_percent = round(float(order_item.discount) / (unit_price * ordered) * 100, 2)
+    line_total = None
+    if ordered > 0:
+        line_total = round(float(order_item.line_total or 0) * float(quantity or 0) / ordered, 2)
+    return {
+        "unit_price": unit_price,
+        "discount_percent": float(discount_percent or 0),
+        "tax_rate": float(order_item.tax_rate) if order_item.tax_rate is not None else None,
+        "line_total": line_total,
+    }
