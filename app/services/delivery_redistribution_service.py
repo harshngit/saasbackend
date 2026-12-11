@@ -363,7 +363,11 @@ def confirm(
     ) if replay_check else None
     # A retry of a confirm that already completed the delivery: answer before the status
     # check below would refuse it.
-    if fingerprint and delivery.status not in TARGET_STATUSES             and delivery_service._already_confirmed_with(db, delivery, fingerprint):
+    if (
+        fingerprint
+        and delivery.status not in TARGET_STATUSES
+        and delivery_service._already_confirmed_with(db, delivery, fingerprint)
+    ):
         return None
 
     if delivery.status not in TARGET_STATUSES:
