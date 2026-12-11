@@ -364,6 +364,24 @@ def test_payment_at_order_creation_gets_a_receipt(wa):
     assert _components(_payloads(wa, "order_receipt_pdf")[0])["body_2"]["value"] == "400.00"
 
 
+def test_receipt_body_values_order(wa):
+    """Receipt template body: {{1}} name, {{2}} amount, {{3}} order no, {{4}} ORDER date (not the
+    payment date), {{5}} store -- the default and MSG91_WA_RECEIPT_BODY_VARS on Cloudflare."""
+    from datetime import datetime, timezone
+    assert settings.msg91_wa_receipt_body_vars == "customer_name,amount,order_number,order_date,store_name"
+    f = _firm()
+    c = _customer(f)
+    order = _order(f, c, qty=2, payment_status="pending")
+    with SessionLocal() as db:   # an order placed weeks before the payment
+        db.get(SalesOrder, order["id"]).order_date = datetime(2026, 1, 15, 6, 0, tzinfo=timezone.utc)
+        db.commit()
+    assert _pay(f, order, 500).status_code == 200
+    comp = _components(_payloads(wa, "order_receipt_pdf")[-1])
+    body = [comp[f"body_{i}"]["value"] for i in range(1, 6)]
+    assert body == [c["name"], "500.00", order["order_number"], "15 Jan 2026", f["org_name"]]
+    assert "body_6" not in comp
+
+
 def test_payment_receipts_route_also_sends_a_receipt(wa):
     f = _firm()
     c = _customer(f)

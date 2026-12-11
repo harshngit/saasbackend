@@ -1119,8 +1119,9 @@ def _confirm_payment(db: Session, user: User, delivery: Delivery, payload: Deliv
     confirm's own transaction by the same code as POST /deliveries/{id}/collections (all of
     its rules: at most what the order still owes, Day-End open). None when no payment was
     sent. A replayed confirm (applied=False) creates nothing and returns the collection its
-    first run recorded."""
-    if not payload.payment_amount or payload.payment_amount <= 0:
+    first run recorded. A failed attempt hands nothing over, so any payment sent with it is
+    ignored: no collection (record money taken anyway via POST /deliveries/{id}/collections)."""
+    if payload.failed or not payload.payment_amount or payload.payment_amount <= 0:
         return None
     db.flush()   # the session does not autoflush: make the confirm's own history entry visible
     entry = (
@@ -1176,7 +1177,8 @@ def confirm_delivery(
 
     `payment_amount` > 0 (with `payment_method`, `payment_proof_url`) also records one
     customer collection, awaiting approval, in the same transaction: if either fails,
-    neither is saved. A repeated identical confirm creates no second collection.
+    neither is saved. A repeated identical confirm creates no second collection. With
+    `failed: true` the payment fields are ignored and `collection` is null.
     """
     # Stage timings go to the Server-Timing header and, for a request over 5 s, to one
     # "slow request" log line (app.core.perf).
@@ -1243,6 +1245,11 @@ def app_confirm_delivery(
     quantities never change; no warehouse stock moves.
 
     409 when an item's `expected_max` no longer matches the server's figure.
+
+    A payment sent with it is recorded as on POST /deliveries/{id}/confirm (ignored when
+    `failed: true`). An identical retry (same items, POD, notes and outcome; e.g. sent again
+    after a client timeout) changes nothing and returns the first result, including the
+    collection that first request recorded.
     """
     delivery = _owned_delivery(db, delivery_id, user)
     # Before the spare units are moved between deliveries (not only in the confirm itself).
@@ -1263,14 +1270,16 @@ def app_confirm_delivery(
         failed=payload.failed,
         failure_reason=payload.failure_reason,
         receiver_name=payload.receiver_name,
+        replay_check=True,
     )
-    coll = _confirm_payment(db, user, delivery, payload, applied=True)
+    applied = reallocations is not None
+    coll = _confirm_payment(db, user, delivery, payload, applied=applied)
     db.commit()
     db.refresh(delivery)
     out = _delivery_out(db, delivery)
     return AppDeliveryConfirmOut(
         **out.model_dump(),
-        reallocations=reallocations,
+        reallocations=reallocations or [],
         collection=_collection_brief(db, coll),
         **delivery_redistribution_service.delivered_amounts(db, delivery),
     )

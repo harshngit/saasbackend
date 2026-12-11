@@ -235,7 +235,7 @@ class Settings(BaseSettings):
     msg91_wa_invoice_template: str = "order_invoice_pdf"
     msg91_wa_invoice_body_vars: str = "customer_name,order_number,store_name,invoice_number"
     msg91_wa_receipt_template: str = "order_receipt_pdf"
-    msg91_wa_receipt_body_vars: str = "customer_name,amount,order_number,payment_date,store_name"
+    msg91_wa_receipt_body_vars: str = "customer_name,amount,order_number,order_date,store_name"
 
     # Request header carrying the real client IP when the app sits behind a proxy that
     # sets it (Cloudflare: CF-Connecting-IP). Empty = use the socket peer address. Only
