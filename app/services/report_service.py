@@ -1230,8 +1230,6 @@ def _payment_collection(db: Session, org_id: str, df: datetime | None, dt: datet
 
     if customer_id:
         q = q.filter(CustomerPayment.customer_id == customer_id)
-    if payment_mode:
-        q = q.filter(CustomerPayment.payment_mode == payment_mode.lower())
     if search:
         s = f"%{search}%"
         q = q.join(Customer, Customer.id == CustomerPayment.customer_id, isouter=True).filter(
@@ -1245,12 +1243,20 @@ def _payment_collection(db: Session, org_id: str, df: datetime | None, dt: datet
 
     payments = q.order_by(CustomerPayment.received_on.desc(), CustomerPayment.id.desc()).all()
 
+    # Group by payment-method family, so "Google Pay" / "PhonePe" count as UPI and
+    # "Credit Card" / "Debit Card" as card; the filter matches the same family.
+    from app.services.cash_reconciliation_service import normalize_payment_method
+
+    if payment_mode:
+        wanted = normalize_payment_method(payment_mode)
+        payments = [p for p in payments if normalize_payment_method(p.payment_mode) == wanted]
+
     total_collected = round(sum(p.amount for p in payments), 2)
     mode_totals: dict[str, float] = defaultdict(float)
     total_unallocated = 0.0
 
     for p in payments:
-        mode_totals[p.payment_mode or "other"] += p.amount
+        mode_totals[normalize_payment_method(p.payment_mode) if p.payment_mode else "other"] += p.amount
         total_unallocated += getattr(p, "unallocated_amount", 0.0) or 0.0
 
     summary = {

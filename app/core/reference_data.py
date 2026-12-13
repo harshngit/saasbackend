@@ -96,15 +96,35 @@ INDIAN_STATES = [
 
 # Lower-case, matching the Customer Profile spec's own example values.
 CUSTOMER_STATUSES = ["active", "inactive", "blacklisted", "prospect"]
-CUSTOMER_TYPES = ["individual", "business", "government", "dealer", "distributor", "vendor"]
+CUSTOMER_TYPES = [
+    "individual", "business", "government", "dealer", "distributor", "vendor",
+    "corporate", "retail customer", "wholesale customer", "export customer",
+    "online customer", "walk-in customer", "other",
+]
+# Suggestions for customer_category (free text, not validated).
+CUSTOMER_CATEGORIES = [
+    "Retail", "Wholesale", "Corporate", "VIP", "Premium", "Regular", "Distributor",
+    "Dealer", "Franchise", "Government", "Educational Institution", "Non-Profit",
+]
+# Suggestions for a product type name (products use product_type_id; not validated).
+PRODUCT_TYPES = [
+    "Physical Product", "Service", "Digital Product", "Raw Material", "Semi-Finished Product",
+    "Finished Goods", "Asset", "Spare Part", "Consumable", "Bundle/Kit", "Subscription", "Gift Card",
+]
 
-SALES_TYPES = ["Quotation", "Sales Order", "Invoice", "POS Sale", "Return", "Credit Note"]
+SALES_TYPES = [
+    "Quotation", "Sales Order", "Invoice", "POS Sale", "Return", "Credit Note",
+    "Proforma Invoice", "Tax Invoice", "Credit Sale", "Cash Sale", "Delivery Challan", "Sales Return",
+]
 SALES_STATUSES = ["Draft", "Confirmed", "Completed", "Cancelled", "Returned"]
 INVOICE_PAYMENT_STATUSES = ["Unpaid", "Partial", "Paid", "Refunded"]
 
 ORDER_STATUSES_SHEET = ["Draft", "Confirmed", "Processing", "Completed", "Cancelled"]
 
-PURCHASE_TYPES = ["Purchase Order", "Direct Purchase", "Service Purchase", "Asset Purchase"]
+PURCHASE_TYPES = [
+    "Purchase Order", "Direct Purchase", "Service Purchase", "Asset Purchase",
+    "Purchase Requisition", "Request for Quotation (RFQ)", "Import Purchase", "Local Purchase",
+]
 PURCHASE_STATUSES = ["Draft", "Confirmed", "Closed", "Cancelled", "Ordered", "Received", "Invoiced", "Paid", "Pending", "Approved"]
 RECEIVING_STATUSES = ["not_received", "partially_received", "fully_received", "Pending", "Partial", "Completed"]
 PURCHASE_PAYMENT_STATUSES = ["Unpaid", "Partial", "Paid"]
@@ -128,7 +148,19 @@ RETURN_TYPES = ["Refund", "Replacement", "Credit Note"]
 RETURN_STATUSES = ["Requested", "Approved", "Refunded", "Closed"]
 
 # Open lists — the sheet ends these with "etc.", so they are suggestions only.
-PAYMENT_METHODS = ["Cash", "Card", "UPI", "Bank Transfer", "Cheque", "Wallet", "Credit"]
+PAYMENT_METHODS = [
+    "Cash", "Card", "UPI", "Bank Transfer", "Cheque", "Wallet", "Credit",
+    "Credit Card", "Debit Card", "Google Pay", "PhonePe", "Paytm", "Bank Transfer (NEFT/RTGS/IMPS)",
+    "Credit Account",
+]
+# Every payment method -> the reporting group it is counted under, so "Google Pay" and
+# "UPI" land in one bucket. normalize_payment_method() applies this to stored values.
+PAYMENT_METHOD_GROUPS = {
+    "Cash": "cash", "Card": "card", "UPI": "upi", "Bank Transfer": "bank_transfer",
+    "Cheque": "cheque", "Wallet": "wallet", "Credit": "credit",
+    "Credit Card": "card", "Debit Card": "card", "Google Pay": "upi", "PhonePe": "upi",
+    "Paytm": "upi", "Bank Transfer (NEFT/RTGS/IMPS)": "bank_transfer", "Credit Account": "credit",
+}
 EXPENSE_TYPES = ["Operational", "Capital", "Reimbursable", "Petty Cash", "Travel", "Utilities"]
 INVOICE_STATUSES = ["Draft", "Issued", "Paid", "Cancelled"]
 UNITS_OF_MEASURE = ["Piece", "Box", "Kg", "Gram", "Litre", "Millilitre", "Metre", "Dozen", "Pack", "Set"]

@@ -42,16 +42,19 @@ def normalize_payment_method(mode: str | None) -> str:
     s = mode.strip().lower()
     if "razorpay" in s:
         return "razorpay"
-    if s in ("bank transfer", "bank_transfer", "neft", "rtgs", "imps", "wire"):
+    if s in ("bank transfer", "bank_transfer", "neft", "rtgs", "imps", "wire",
+             "bank transfer (neft/rtgs/imps)", "neft/rtgs/imps"):
         return "bank_transfer"
-    if s in ("credit card", "debit card", "card"):
+    if s in ("credit card", "debit card", "card", "credit_card", "debit_card"):
         return "card"
-    if s in ("upi", "gpay", "phonepe", "paytm"):
+    if s in ("upi", "gpay", "phonepe", "paytm", "google pay", "google_pay", "phone pe"):
         return "upi"
     if s in ("cash on delivery", "cod"):
         return "cod"
     if s in ("cheque", "check"):
         return "cheque"
+    if s in ("credit account", "credit_account"):
+        return "credit"
     if s == "cash":
         return "cash"
     return s.replace(" ", "_")

@@ -481,6 +481,8 @@ class CompanyOptions(BaseModel):
     number_series: dict[str, str]        # series -> the prefix in use for this firm
     customer_statuses: list[str]
     customer_types: list[str]
+    customer_categories: list[str] = []   # suggestions (free text)
+    product_types: list[str] = []         # suggestions (free text)
     sales_types: list[str]
     sales_statuses: list[str]
     order_statuses: list[str]
@@ -497,6 +499,7 @@ class CompanyOptions(BaseModel):
     return_types: list[str]
     return_statuses: list[str]
     payment_methods: list[str]
+    payment_method_groups: dict[str, str] = {}  # method -> reporting group
     units_of_measure: list[str]
 
 
