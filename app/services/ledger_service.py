@@ -124,6 +124,12 @@ def build(
                 credited.get(note.credit_note_for_invoice_id, 0) + (note.total or 0), 2
             )
 
+    # Display only: unattached credit (advances, extra credit notes) applied to the open
+    # invoices oldest first, so ageing / overdue never exceed what the ledger says is owed.
+    from app.services import credit_display_service
+
+    credit_view = credit_display_service.view(db, customer.organization_id, customer.id)
+
     for invoice in invoices:
         when = _aware(invoice.invoice_date) or now
         if invoice.is_credit_note:
@@ -160,6 +166,9 @@ def build(
         unpaid = round(
             (invoice.total or 0) - (invoice.amount_paid or 0) - credited.get(invoice.id, 0), 2
         )
+        shown = credit_view.due_for_invoice(invoice) if credit_view is not None else None
+        if shown is not None:
+            unpaid = shown
         if unpaid > 0:
             days = _age_in_days(invoice, now)
             b = _bucket(days)

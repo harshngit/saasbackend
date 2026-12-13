@@ -44,7 +44,7 @@ from app.models import (
 )
 from app.services.tracking_service import TrackingError
 from app.core import notification_types as nt
-from app.services import notification_service, numbering_service, stock_service
+from app.services import credit_display_service, notification_service, numbering_service, stock_service
 
 
 def _require_transition(current: str, new: str) -> None:
@@ -347,7 +347,10 @@ def amount_due(db: Session, delivery: Delivery, ctx: dict | None = None) -> floa
         else db.query(Invoice).filter(Invoice.order_id == order.id, Invoice.is_credit_note.is_(False))
     )
     paid = sum(i.amount_paid or 0 for i in invoices)
-    return round(max((order.total or 0) - paid, 0), 2)
+    # Display only: the customer's credit notes and unattached credit (advances) are
+    # applied oldest invoice first, so this never asks for money the ledger says is settled.
+    cache = ctx.setdefault("credit_views", {}) if ctx is not None else None
+    return credit_display_service.order_due(db, order, (order.total or 0) - paid, cache)
 
 
 def previous_pending_balance(db: Session, delivery: Delivery, ctx: dict | None = None) -> float:
@@ -1381,6 +1384,8 @@ def delivery_list_context(db: Session, deliveries: list[Delivery]) -> dict:
     if missing:
         orders.update({o.id: o for o in db.query(SalesOrder).filter(SalesOrder.id.in_(missing))})
     keep += list(orders.values())
+    ctx["credit_views"] = credit_display_service.views(
+        db, deliveries[0].organization_id, {o.customer_id for o in orders.values()})
     warehouse_ids = {o.warehouse_id for o in orders.values() if o.warehouse_id}
     warehouse_ids |= {d.warehouse_id for d in deliveries if d.warehouse_id}
     if warehouse_ids:

@@ -716,6 +716,7 @@ def list_invoices(
         secondary_key=Invoice.id.desc(),
     )
     items, total, page, page_size, total_pages = paginate(q, page=page, page_size=page_size)
+    _set_display_outstanding(db, org_id, items)
     return PaginatedResponse(
         items=[InvoiceOut.model_validate(inv) for inv in items],
         total=total,
@@ -750,7 +751,22 @@ def get_invoice(id: str, user: User = Depends(_view), db: Session = Depends(get_
         invoice.payment_link_url = None
         invoice.payment_link_status = None
 
+    _set_display_outstanding(db, org_id, [invoice])
     return invoice
+
+
+def _set_display_outstanding(db: Session, org_id: str, invoices: list[Invoice]) -> None:
+    """Display only: each invoice's due after the customer's credit notes and unattached
+    credit, applied oldest invoice first (credit_display_service). Nothing is written."""
+    from app.services import credit_display_service
+
+    rows = [i for i in invoices if not i.is_credit_note]
+    credit = credit_display_service.views(db, org_id, {i.customer_id for i in rows}, [i.customer for i in rows])
+    for inv in invoices:
+        view = credit.get(inv.customer_id) if not inv.is_credit_note else None
+        shown = view.due_for_invoice(inv) if view is not None else None
+        if shown is not None:
+            inv.display_outstanding = shown
 
 
 def _resolve_file_reference(db: Session, org_id: str, reference: str | None) -> bytes | None:

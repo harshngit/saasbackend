@@ -47,7 +47,8 @@ from app.schemas.sales_order import (
     UserBrief,
 )
 from app.services import (
-    delivery_service, lookup_service, notification_service, order_service, payment_service, stock_service,
+    credit_display_service, delivery_service, lookup_service, notification_service, order_service,
+    payment_service, stock_service,
 )
 
 router = APIRouter(
@@ -186,6 +187,11 @@ def _order_context(db: Session, orders: list[SalesOrder]) -> dict:
             ctx["direct_payments"].setdefault(pmt.order_id, []).append(pmt)
         if alloc_order_id in id_set:
             ctx["alloc_payments"].setdefault(alloc_order_id, []).append(pmt)
+    # Display-only credit figures for every customer on the page, in three queries.
+    for org_id in org_ids:
+        ctx.setdefault("credit_views", {}).update(credit_display_service.views(
+            db, org_id, {o.customer_id for o in orders if o.organization_id == org_id},
+            [o.customer for o in orders if o.organization_id == org_id]))
     return ctx
 
 
@@ -307,6 +313,25 @@ def _order_out(db: Session, order: SalesOrder, warnings: list[str] | None = None
     else:
         out.paid_amount = 0.0
         out.remaining_balance = out.current_order_amount
+
+    # Display only: the customer's credit notes and unattached credit (advances) applied
+    # oldest invoice first, so the order never shows more owed than the ledger
+    # (credit_display_service). paid_amount and the stored invoices are unchanged.
+    credit_cache = ctx.setdefault("credit_views", {}) if ctx is not None else {}
+    if order.customer_id and order.customer_id not in credit_cache:
+        credit_cache.update(credit_display_service.views(db, order.organization_id, [order.customer_id]))
+    credit_view = credit_cache.get(order.customer_id) if order.customer_id else None
+    if credit_view is not None:
+        if order_invs:
+            shown = round(sum(
+                credit_view.invoice_due.get(i.id, max(payment_service.outstanding(i), 0.0)) for i in order_invs
+            ), 2)
+        else:
+            shown = credit_view.order_due(order.id, out.current_order_amount)
+        if shown < out.remaining_balance:
+            out.remaining_balance = shown
+            if shown <= 0.01 and out.current_order_amount > 0:
+                inv_status = "paid"
 
     out.total_due = round(prev_bal + out.remaining_balance, 2)
 

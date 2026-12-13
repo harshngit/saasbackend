@@ -156,9 +156,16 @@ class InvoiceOut(BaseModel):
     order_number: str | None = Field(
         default=None, description="The linked sales order's number (e.g. SO-10001-2026-1253); null without one")
 
-    @computed_field(description="What is still owed on this invoice")
+    # Set by GET /invoices and GET /invoices/{id}: the due after the customer's credit notes
+    # and unattached credit (display only, see credit_display_service). Not serialised.
+    display_outstanding: float | None = Field(default=None, exclude=True)
+
+    @computed_field(description="What is still owed on this invoice (after the customer's "
+                                "credit notes and unattached credit on list / detail)")
     @property
     def outstanding_amount(self) -> float:
+        if self.display_outstanding is not None:
+            return self.display_outstanding
         return round((self.total or 0) - (self.amount_paid or 0), 2)
 
 

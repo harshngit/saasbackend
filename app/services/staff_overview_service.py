@@ -56,6 +56,7 @@ from app.schemas.staff_overview import (
 )
 from app.core.permissions import DEFAULT_DATA_SCOPE
 from app.core.workflow import OPEN_DELIVERY_STATUSES
+from app.services import credit_display_service
 from app.services.report_service import SALE_STATUSES
 
 DEFAULT_DAYS = 7          # the window `performance` covers when none is asked for
@@ -532,6 +533,7 @@ def _delivery_blocks(db: Session, staff: User, start: date, end: date, df: datet
         )
     }
     paid = _paid_by_order(db, list(orders))
+    credit = credit_display_service.views(db, staff.organization_id, {o.customer_id for o in orders.values()})
 
     def order_of(delivery: Delivery):  # noqa: ANN202
         return orders.get(delivery.sales_order_id) if delivery.sales_order_id else None
@@ -643,8 +645,8 @@ def _delivery_blocks(db: Session, staff: User, start: date, end: date, df: datet
                 scheduled_at=delivery.scheduled_date or delivery.created_at,
                 # A settled invoice means it is already paid for; anything else is
                 # collect-on-delivery.
-                payment_type=_payment_type(order_of(delivery), paid),
-                amount_due=_amount_due(order_of(delivery), paid),
+                payment_type=_payment_type(order_of(delivery), paid, credit),
+                amount_due=_amount_due(order_of(delivery), paid, credit),
                 status=delivery.status,
             )
             for delivery in open_rows[:ASSIGNED_ROWS]
@@ -654,16 +656,20 @@ def _delivery_blocks(db: Session, staff: User, start: date, end: date, df: datet
     }
 
 
-def _payment_type(order, paid: dict[str, float]) -> str:  # noqa: ANN001
+def _payment_type(order, paid: dict[str, float], credit=None, customer_id=None) -> str:  # noqa: ANN001
     if order is None:
         return "cod"
-    return "prepaid" if paid.get(order.id, 0) + 0.01 >= (order.total or 0) else "cod"
+    return "prepaid" if _amount_due(order, paid, credit, customer_id) <= 0.01 else "cod"
 
 
-def _amount_due(order, paid: dict[str, float]) -> float:  # noqa: ANN001
+def _amount_due(order, paid: dict[str, float], credit=None, customer_id=None) -> float:  # noqa: ANN001
+    """Order total less what was received, less (display only) the customer's credit
+    notes / unattached credit applied oldest invoice first (credit_display_service)."""
     if order is None:
         return 0.0
-    return round(max((order.total or 0) - paid.get(order.id, 0), 0), 2)
+    raw = (order.total or 0) - paid.get(order.id, 0)
+    view = (credit or {}).get(customer_id or getattr(order, "customer_id", None))
+    return view.order_due(order.id, raw) if view is not None else round(max(raw, 0), 2)
 
 
 # -------------------------------- generic --------------------------------
@@ -908,11 +914,16 @@ def build_my_delivery_dashboard(
     handed_over = (
         mine.filter(Delivery.status.in_(_DELIVERED))
         .join(SalesOrder, SalesOrder.id == Delivery.sales_order_id)
-        .with_entities(SalesOrder.id, SalesOrder.total)
+        .with_entities(SalesOrder.id, SalesOrder.total, SalesOrder.customer_id)
         .all()
     )
-    paid = _paid_by_order(db, list({order_id for order_id, _ in handed_over}))
-    receivable = sum(max((total or 0) - paid.get(order_id, 0), 0) for order_id, total in handed_over)
+    paid = _paid_by_order(db, list({order_id for order_id, _, _ in handed_over}))
+    credit = credit_display_service.views(db, staff.organization_id, {cid for _, _, cid in handed_over})
+    receivable = sum(
+        credit[cid].order_due(order_id, (total or 0) - paid.get(order_id, 0)) if cid in credit
+        else max((total or 0) - paid.get(order_id, 0), 0)
+        for order_id, total, cid in handed_over
+    )
 
     # Collected: payments in the period against the orders of any of this employee's deliveries.
     their_order_ids = mine.filter(Delivery.sales_order_id.isnot(None)).with_entities(Delivery.sales_order_id)
@@ -943,6 +954,7 @@ def build_my_delivery_dashboard(
         .all()
     )
     open_paid = _paid_by_order(db, [r.order_id for r in open_rows if r.order_id])
+    open_credit = credit_display_service.views(db, staff.organization_id, {r.customer_id for r in open_rows})
 
     loading = (
         db.query(VehicleLoading)
@@ -965,8 +977,8 @@ def build_my_delivery_dashboard(
             order=_order_ref(order),
             customer=_customer_ref_from(r.customer_id, r.business_name, r.name),
             scheduled_at=r.scheduled_date or r.created_at,
-            payment_type=_payment_type(order, open_paid),
-            amount_due=_amount_due(order, open_paid),
+            payment_type=_payment_type(order, open_paid, open_credit, r.customer_id),
+            amount_due=_amount_due(order, open_paid, open_credit, r.customer_id),
             status=r.status,
         ))
 
