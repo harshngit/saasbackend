@@ -38,6 +38,7 @@ class EmployeeStatus(str, Enum):
     NOTICE_PERIOD = "notice_period"
     RESIGNED = "resigned"
     TERMINATED = "terminated"
+    RETIRED = "retired"
 
 
 class AccountStatus(str, Enum):

@@ -259,6 +259,8 @@ def company_options(
         },
         customer_statuses=R.CUSTOMER_STATUSES,
         customer_types=R.CUSTOMER_TYPES,
+        customer_categories=R.CUSTOMER_CATEGORIES,
+        product_types=R.PRODUCT_TYPES,
         sales_types=R.SALES_TYPES,
         sales_statuses=R.SALES_STATUSES,
         order_statuses=R.ORDER_STATUSES_SHEET,
@@ -275,6 +277,7 @@ def company_options(
         return_types=R.RETURN_TYPES,
         return_statuses=R.RETURN_STATUSES,
         payment_methods=R.PAYMENT_METHODS,
+        payment_method_groups=R.PAYMENT_METHOD_GROUPS,
         units_of_measure=R.UNITS_OF_MEASURE,
     )
 

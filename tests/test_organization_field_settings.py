@@ -17,6 +17,7 @@ from app.main import app
 from app.models import Customer, Lead, Organization, User
 from app.schemas.company import CompanySettingsUpdate
 from app.schemas.customer_profile import CustomerProfileIn
+from app.schemas.employee_profile import EmployeeProfileIn
 from app.schemas.expense import ExpenseCreate, ExpenseUpdate
 from app.schemas.lead import LeadCreate, LeadUpdate
 from app.schemas.product import ProductCreate, ProductUpdate
@@ -26,7 +27,7 @@ from app.schemas.sales_order import OrderCreate, OrderUpdate
 from app.schemas.supplier import SupplierCreate, SupplierUpdate
 from app.services import entitlement_service, field_settings_service as fs
 
-MODULES = ["company", "lead", "customer", "quotation", "product", "sales_order", "supplier", "purchase", "expense"]
+MODULES = ["company", "lead", "customer", "quotation", "product", "sales_order", "supplier", "purchase", "expense", "employee"]
 SCHEMAS = {
     "company": [CompanySettingsUpdate],
     "lead": [LeadCreate, LeadUpdate],
@@ -37,6 +38,7 @@ SCHEMAS = {
     "supplier": [SupplierCreate, SupplierUpdate],
     "purchase": [PurchaseCreate, PurchaseUpdate],
     "expense": [ExpenseCreate, ExpenseUpdate],
+    "employee": [EmployeeProfileIn],
 }
 URL = "/organizations/settings/fields"
 
@@ -96,7 +98,7 @@ def _resolve(models: list[type[BaseModel]], path: str) -> bool:
 # ------------------------------------------------------------------ catalog
 
 
-def test_catalog_has_the_nine_modules_and_real_schema_keys():
+def test_catalog_has_the_ten_modules_and_real_schema_keys():
     catalog = fs.available_fields()
     assert list(catalog) == MODULES
     for module, spec in catalog.items():
@@ -111,15 +113,19 @@ def test_catalog_has_the_nine_modules_and_real_schema_keys():
     ("company", ["name"], [], [], ["legal_name", "primary_mobile", "registered_address", "branch_addresses", "logo_url"]),
     ("lead", ["name", "mobile_number", "lead_source"], [], [], ["email", "assigned_salesperson_id", "notes"]),
     ("customer", ["basic_information.customer_name"], [], [],
-     ["contact_information.mobile_number", "payment_information.opening_balance", "documents.pan_card_id"]),
+     ["contact_information.mobile_number", "payment_information.opening_balance", "documents.pan_card_id",
+      "basic_information.status"]),
     ("quotation", ["items"], ["customer_id", "lead_id"], [], ["valid_until", "terms_conditions"]),
     ("product", ["name"], [], ["has_variants", "variant_attributes", "variations"],
      ["pricing.selling_price", "minimum_stock_level", "category_id", "sub_category_id", "brand_id",
-      "preferred_supplier_id", "vendor", "hsn_code"]),
+      "preferred_supplier_id", "vendor", "hsn_code", "status"]),
     ("sales_order", ["customer_id", "items"], ["delivery_address", "paid_amount"], [], ["discount", "tax", "shipping_address"]),
     ("supplier", ["name"], [], [], ["credit_limit", "opening_balance", "gst_number"]),
     ("purchase", ["invoice_number", "supplier_id", "items"], [], [], ["freight_charges", "round_off", "amount_paid"]),
     ("expense", ["category"], ["amount"], [], ["items", "tax_amount", "tds_amount"]),
+    ("employee", ["name", "contact_information.official_email", "login_security.password"], [], [],
+     ["basic_information.first_name", "employment_information.employee_status", "payroll_information.upi_id",
+      "system_preferences.account_status"]),
 ])
 def test_classifications(module, mandatory, conditional, non_configurable, optional):
     spec = fs.available_fields()[module]
@@ -146,16 +152,19 @@ def test_classifications(module, mandatory, conditional, non_configurable, optio
                  "employee_id_prefix", "company_code", "doc_other_files", "address", "branch_address"]),
     ("lead", ["lead_id", "lead_status", "status", "mobile", "source", "assigned_sales_officer_id",
               "converted_customer_id", "converted_at"]),
-    ("customer", ["basic_information.status", "sales_crm_information.sales_representative", "customer_id",
+    ("customer", ["sales_crm_information.sales_representative", "customer_id",
                   "name", "phone", "gst_number"]),
     ("quotation", ["quotation_number", "status"]),
-    ("product", ["product_id", "status", "is_active", "total_inventory", "price", "min_stock",
+    ("product", ["product_id", "is_active", "total_inventory", "price", "min_stock",
                  "sub_category", "brand"]),
     ("sales_order", ["order_status", "payment_status"]),
     ("supplier", ["supplier_code"]),
     ("purchase", ["grn_number", "purchase_status", "receiving_status", "approval_status", "requested_by",
                   "received_by", "payment_status"]),
     ("expense", ["expense_status", "payment_status", "approval_status", "status"]),
+    ("employee", ["employee_id", "role", "login_security.confirm_password",
+                  "employment_information.reporting_manager", "employment_information.role_detail",
+                  "employment_information.team"]),
 ])
 def test_system_and_workflow_fields_are_excluded(module, excluded):
     keys = {f["key"] for f in fs.available_fields()[module]["fields"]}

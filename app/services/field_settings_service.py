@@ -130,7 +130,7 @@ CATALOG: dict[str, dict] = {
         },
     },
     # CustomerProfileIn (nested sections). customer_name is enforced by POST /customers.
-    # Left out: basic_information.status (account lifecycle) and
+    # basic_information.status is optional (hiding it leaves new customers `active`). Left out:
     # sales_crm_information.sales_representative (read-only, resolved from the id).
     "customer": {
         MANDATORY: {"basic_information.customer_name": "Customer Name"},
@@ -143,6 +143,7 @@ CATALOG: dict[str, dict] = {
             "basic_information.industry": "Industry",
             "basic_information.customer_category": "Customer Category",
             "basic_information.customer_since": "Customer Since",
+            "basic_information.status": "Status",
             "basic_information.profile_image_id": "Profile Image",
             "contact_information.primary_contact_person": "Primary Contact Person",
             "contact_information.designation": "Designation",
@@ -223,7 +224,7 @@ CATALOG: dict[str, dict] = {
         },
     },
     # ProductCreate / ProductUpdate; prices are only accepted under `pricing`. Left out:
-    # product_id (generated), status / is_active (lifecycle), total_inventory (stock), and
+    # product_id (generated), is_active (lifecycle), total_inventory (stock), and
     # the legacy free-text columns `sub_category`, `brand` and `product_type` (the model keeps
     # them only for backward compatibility; sub_category_id / brand_id / product_type_id are
     # the canonical inputs). Variants belong to the product/variant workflow, so they cannot
@@ -238,6 +239,7 @@ CATALOG: dict[str, dict] = {
         },
         OPTIONAL: {
             "short_name": "Short Name",
+            "status": "Status",
             "description": "Description",
             "sku": "SKU",
             "barcode": "Barcode",
@@ -469,6 +471,72 @@ CATALOG: dict[str, dict] = {
             "recurrence_frequency": "Recurrence Frequency",
             "next_due_date": "Next Due Date",
             "tags": "Tags",
+        },
+    },
+    # EmployeeProfileIn (POST /users, PATCH /users/{id}). POST /users
+    # already requires the official email and a password; `name` is composed from first +
+    # last name when omitted. Left out: employee_id (generated), role (legacy enum),
+    # confirm_password (shown with password), and the read-only reporting_manager /
+    # role_detail / team.
+    "employee": {
+        MANDATORY: {
+            "name": "Employee Name",
+            "contact_information.official_email": "Official Email",
+            "login_security.password": "Password",
+        },
+        CONDITIONAL: {},
+        NON_CONFIGURABLE: {},
+        OPTIONAL: {
+            "basic_information.first_name": "First Name",
+            "basic_information.last_name": "Last Name",
+            "basic_information.display_name": "Display Name",
+            "basic_information.gender": "Gender",
+            "basic_information.date_of_birth": "Date of Birth",
+            "basic_information.marital_status": "Marital Status",
+            "basic_information.blood_group": "Blood Group",
+            "basic_information.nationality": "Nationality",
+            "basic_information.profile_photo": "Profile Photo",
+            "contact_information.mobile_number": "Mobile Number",
+            "contact_information.alternate_mobile_number": "Alternate Mobile Number",
+            "contact_information.personal_email": "Personal Email",
+            "contact_information.emergency_contact_name": "Emergency Contact Name",
+            "contact_information.emergency_contact_number": "Emergency Contact Number",
+            "contact_information.emergency_contact_relationship": "Emergency Contact Relationship",
+            "address_information.current_address": "Current Address",
+            "address_information.permanent_address": "Permanent Address",
+            "address_information.city": "City",
+            "address_information.state": "State",
+            "address_information.country": "Country",
+            "address_information.pin_zip_code": "PIN / ZIP Code",
+            "employment_information.designation": "Designation",
+            "employment_information.reporting_manager_id": "Reporting Manager",
+            "employment_information.employment_type": "Employment Type",
+            "employment_information.date_of_joining": "Date of Joining",
+            "employment_information.date_of_exit": "Date of Exit",
+            "employment_information.work_location": "Work Location",
+            "employment_information.shift": "Shift",
+            "employment_information.employee_status": "Employee Status",
+            "employment_information.role_id": "Role",
+            "employment_information.team_id": "Team",
+            "login_security.username": "Username",
+            "payroll_information.basic_salary": "Basic Salary",
+            "payroll_information.bank_name": "Bank Name",
+            "payroll_information.account_number": "Account Number",
+            "payroll_information.ifsc_swift_code": "IFSC / SWIFT Code",
+            "payroll_information.account_holder_name": "Account Holder Name",
+            "payroll_information.upi_id": "UPI ID",
+            "documents.identity_proof_type": "Identity Proof Type",
+            "documents.identity_proof_file": "Identity Proof",
+            "documents.resume_cv": "Resume / CV",
+            "documents.offer_letter": "Offer Letter",
+            "documents.appointment_letter": "Appointment Letter",
+            "documents.experience_certificates": "Experience Certificates",
+            "documents.educational_certificates": "Educational Certificates",
+            "documents.other_documents": "Other Documents",
+            "professional_information.skills": "Skills",
+            "system_preferences.language": "Language",
+            "system_preferences.time_zone": "Time Zone",
+            "system_preferences.account_status": "Account Status",
         },
     },
 }
