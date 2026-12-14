@@ -34,7 +34,7 @@ from app.models import (
     User,
     VehicleLoading,
 )
-from app.services import delivery_service
+from app.services import credit_display_service, delivery_service
 
 # The target is mid-run: dispatched and not finished.
 TARGET_STATUSES = ("in_transit", "partially_delivered")
@@ -293,7 +293,8 @@ def delivered_amounts(db: Session, delivery: Delivery) -> dict:
         "delivered_value": delivered_value,
         "order_delivered_value": order_delivered_value,
         "paid_amount": paid,
-        "app_amount_due": round(max(order_delivered_value - paid, 0), 2),
+        # Display only: less the customer's credit notes / unattached credit (oldest first).
+        "app_amount_due": credit_display_service.order_due(db, order, order_delivered_value - paid),
     }
 
 
