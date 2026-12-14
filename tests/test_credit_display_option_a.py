@@ -349,3 +349,167 @@ def test_no_customer_or_walk_in_untouched(client):
         org = _org(db)
         assert cds.views(db, org.id, [None, ""]) == {}
         assert cds.order_due(db, None, 123.456) == 123.46
+
+
+# ------------------------------------------------- previous balance (Fix 1) + credit notes
+
+
+def test_tester_k_previous_balance_adds_up_to_the_ledger(tester_k):
+    with SessionLocal() as db:
+        d1, d2 = db.get(Delivery, tester_k["d_1268"]), db.get(Delivery, tester_k["d_1270"])
+        for ctx in (None, delivery_service.delivery_list_context(db, [d1, d2])):
+            # SO-1268: nothing due on it any more, the 1,000 of SO-1270 is the other balance
+            assert delivery_service.previous_pending_balance(db, d1, ctx) == 1000.0
+            assert delivery_service.amount_due(db, d1, ctx) == 0.0
+            # SO-1270: no previous balance, 1,000 due on this delivery
+            assert delivery_service.previous_pending_balance(db, d2, ctx) == 0.0
+            assert delivery_service.amount_due(db, d2, ctx) == 1000.0
+
+
+def test_in_progress_delivery_with_credit(client):
+    with SessionLocal() as db:
+        org = _org(db)
+        cust = _customer(db, org, "In Progress Credit")
+        o_old = _order(db, org, cust, 600, PAST)
+        _invoice(db, org, cust, o_old, 600, 0, PAST)
+        _advance(cust, 200)
+        o_new = _order(db, org, cust, 900, NOW)
+        _invoice(db, org, cust, o_new, 900, 0, NOW)
+        d = _delivery(db, org, cust, o_new)
+        _close(db, cust)
+        assert cust.outstanding_balance == 1300
+        prev, due = delivery_service.previous_pending_balance(db, d), delivery_service.amount_due(db, d)
+        assert (prev, due) == (400.0, 900.0)       # credit went to the older invoice
+        assert prev + due == cust.outstanding_balance
+
+
+def test_in_progress_delivery_without_credit(client):
+    with SessionLocal() as db:
+        org = _org(db)
+        cust = _customer(db, org, "In Progress No Credit")
+        o_old = _order(db, org, cust, 600, PAST)
+        _invoice(db, org, cust, o_old, 600, 100, PAST)
+        o_new = _order(db, org, cust, 900, NOW)
+        _invoice(db, org, cust, o_new, 900, 0, NOW)
+        d = _delivery(db, org, cust, o_new)
+        _close(db, cust)
+        prev, due = delivery_service.previous_pending_balance(db, d), delivery_service.amount_due(db, d)
+        assert (prev, due) == (500.0, 900.0)       # unchanged from before
+        assert prev + due == cust.outstanding_balance == 1400
+
+
+def test_credit_note_outstanding_is_zero(client):
+    with SessionLocal() as db:
+        org = _org(db)
+        cust = _customer(db, org, "CN Label")
+        o = _order(db, org, cust, 1000, PAST)
+        inv = _invoice(db, org, cust, o, 1000, 1000, PAST)
+        note = _credit_note(db, org, cust, inv, 308, PAST + timedelta(days=1))
+        _close(db, cust)
+        note_id, cust_id, total_billed = note.id, cust.id, cust.total_billed
+    r = client.get("/invoices", params={"customer_id": cust_id, "page_size": 100})
+    assert r.status_code == 200, r.text
+    row = {x["id"]: x for x in r.json()["items"]}[note_id]
+    assert row["is_credit_note"] is True and row["outstanding_amount"] == 0.0 and row["total"] == 308
+    r = client.get(f"/invoices/{note_id}")
+    assert r.status_code == 200 and r.json()["outstanding_amount"] == 0.0
+    with SessionLocal() as db:  # nothing written
+        assert db.get(Invoice, note_id).total == 308 and db.get(Customer, cust_id).total_billed == total_billed
+
+
+# ------------------------------------------------- previous balance as of the delivery date (Fix 2)
+
+
+def _payment(db, org, cust, amount, when, order=None, invoice=None):
+    from app.models import CustomerPayment
+
+    db.add(CustomerPayment(organization_id=org.id, customer_id=cust.id, amount=amount, received_on=when,
+                           created_at=when, order_id=order.id if order else None,
+                           invoice_id=invoice.id if invoice else None))
+    cust.total_received = round((cust.total_received or 0) + amount, 2)
+    if invoice is not None:
+        invoice.amount_paid = round((invoice.amount_paid or 0) + amount, 2)
+    db.flush()
+
+
+def _delivered(db, org, cust, order, when) -> Delivery:
+    d = Delivery(organization_id=org.id, delivery_note_number=_n("DO"), customer_id=cust.id,
+                 sales_order_id=order.id, status="delivered", confirmed_at=when)
+    db.add(d)
+    db.flush()
+    return d
+
+
+def test_tester_k_delivered_so_1268_has_no_previous_balance(tester_k):
+    with SessionLocal() as db:
+        org = _org(db)
+        cust = db.get(Customer, tester_k["cust"])
+        so_1268 = db.get(SalesOrder, tester_k["so_1268"])
+        # DO-0196: SO-1268 delivered after its invoice, before SO-1270 existed
+        d = _delivered(db, org, cust, so_1268, PAST + timedelta(days=2))
+        db.commit()
+        for ctx in (None, delivery_service.delivery_list_context(db, [d])):
+            assert delivery_service.previous_pending_balance(db, d, ctx) == 0.0
+            assert delivery_service.amount_due(db, d, ctx) == 0.0
+        # SO-1270 still in progress: previous 0, due 1,000
+        d2 = db.get(Delivery, tester_k["d_1270"])
+        assert d2.status == "planned"
+        assert delivery_service.previous_pending_balance(db, d2) == 0.0
+        assert delivery_service.amount_due(db, d2) == 1000.0
+        # ledger untouched
+        assert db.get(Customer, tester_k["cust"]).outstanding_balance == 1000
+
+
+def test_earlier_delivered_order_ignores_a_later_unpaid_order(client):
+    with SessionLocal() as db:
+        org = _org(db)
+        cust = _customer(db, org, "Two Orders")
+        o1 = _order(db, org, cust, 700, PAST)
+        i1 = _invoice(db, org, cust, o1, 700, 0, PAST)
+        _payment(db, org, cust, 700, PAST + timedelta(hours=2), order=o1, invoice=i1)
+        d1 = _delivered(db, org, cust, o1, PAST + timedelta(hours=1))
+        o2 = _order(db, org, cust, 450, PAST + timedelta(days=3))
+        _invoice(db, org, cust, o2, 450, 0, PAST + timedelta(days=3))
+        _close(db, cust)
+        assert cust.outstanding_balance == 450
+        assert delivery_service.previous_pending_balance(db, d1) == 0.0  # the later 450 is not "previous"
+
+
+def test_delivered_order_keeps_real_earlier_dues(client):
+    with SessionLocal() as db:
+        org = _org(db)
+        cust = _customer(db, org, "Earlier Dues", opening=100)
+        o_old = _order(db, org, cust, 500, PAST)
+        i_old = _invoice(db, org, cust, o_old, 500, 0, PAST)
+        _payment(db, org, cust, 200, PAST + timedelta(days=1), invoice=i_old)   # part paid before
+        _payment(db, org, cust, 50, PAST + timedelta(days=1))                     # an advance before
+        o_new = _order(db, org, cust, 900, PAST + timedelta(days=2))
+        i_new = _invoice(db, org, cust, o_new, 900, 0, PAST + timedelta(days=2))
+        d = _delivered(db, org, cust, o_new, PAST + timedelta(days=3))
+        # after the delivery: more payments and a later order -- all ignored
+        _payment(db, org, cust, 300, PAST + timedelta(days=4), invoice=i_old)
+        o_later = _order(db, org, cust, 999, PAST + timedelta(days=5))
+        _invoice(db, org, cust, o_later, 999, 0, PAST + timedelta(days=5))
+        _payment(db, org, cust, 400, PAST + timedelta(days=4), order=o_new, invoice=i_new)
+        _close(db, cust)
+        # 100 opening + 500 old invoice - 200 - 50 paid before = 350
+        assert delivery_service.previous_pending_balance(db, d) == 350.0
+        ctx = delivery_service.delivery_list_context(db, [d])
+        assert delivery_service.previous_pending_balance(db, d, ctx) == 350.0
+
+
+def test_in_progress_delivery_behaviour_unchanged(client):
+    with SessionLocal() as db:
+        org = _org(db)
+        cust = _customer(db, org, "Still In Progress")
+        o_old = _order(db, org, cust, 600, PAST)
+        _invoice(db, org, cust, o_old, 600, 100, PAST)
+        o_new = _order(db, org, cust, 900, NOW)
+        _invoice(db, org, cust, o_new, 900, 0, NOW)
+        o_later = _order(db, org, cust, 300, NOW + timedelta(seconds=5))
+        _invoice(db, org, cust, o_later, 300, 0, NOW + timedelta(seconds=5))
+        d = _delivery(db, org, cust, o_new)  # status planned
+        _close(db, cust)
+        # current ledger (1,700) minus this order's 900: every other open due counts
+        assert delivery_service.previous_pending_balance(db, d) == 800.0
+        assert delivery_service.amount_due(db, d) == 900.0

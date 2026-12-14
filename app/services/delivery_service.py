@@ -371,6 +371,11 @@ def previous_pending_balance(db: Session, delivery: Delivery, ctx: dict | None =
     if cust is None:
         return 0.0
 
+    if delivery.status in FINISHED_DELIVERY_STATUSES:
+        # A finished delivery shows the balance as it stood when it was confirmed, so
+        # later orders never appear as its "previous" balance (display only).
+        return previous_balance_as_of(db, delivery, cust, ctx)
+
     current_outstanding = float(cust.outstanding_balance or 0.0)
 
     # Invoices associated with this delivery or its parent sales order in the same tenant org
@@ -402,12 +407,96 @@ def previous_pending_balance(db: Session, delivery: Delivery, ctx: dict | None =
             if inv not in invoices_current:
                 invoices_current.append(inv)
 
+    # This order's invoices at their CREDITED due (credit notes + unattached credit applied
+    # oldest first, as amount_due shows them), so previous balance + amount_due adds up to
+    # the ledger outstanding. Display only; nothing is written.
+    cache = ctx.setdefault("credit_views", {}) if ctx is not None else {}
+    if cust.id not in cache:
+        cache.update(credit_display_service.views(db, cust.organization_id, [cust.id], [cust]))
+    credit_view = cache.get(cust.id)
     current_unpaid_invoiced = sum(
-        max((inv.total or 0.0) - (inv.amount_paid or 0.0), 0.0)
+        credit_view.invoice_due.get(inv.id, max((inv.total or 0.0) - (inv.amount_paid or 0.0), 0.0))
+        if credit_view is not None else max((inv.total or 0.0) - (inv.amount_paid or 0.0), 0.0)
         for inv in invoices_current
     )
 
     return round(max(current_outstanding - current_unpaid_invoiced, 0.0), 2)
+
+
+# Deliveries whose previous balance is frozen at the moment they were confirmed.
+FINISHED_DELIVERY_STATUSES = ("delivered", "completed", "failed")
+
+
+def _as_of_rows(db: Session, org_id: str, customer_ids: set[str]) -> dict:
+    """Every invoice, payment and payment allocation of these customers, grouped by
+    customer -- what previous_balance_as_of reads. Three queries for any number."""
+    from app.models import CustomerPayment, CustomerPaymentAllocation
+
+    rows: dict = {cid: {"invoices": [], "payments": [], "allocs": {}} for cid in customer_ids}
+    if not customer_ids:
+        return rows
+    for inv in (db.query(Invoice).options(lazyload("*"))
+                .filter(Invoice.organization_id == org_id, Invoice.customer_id.in_(customer_ids))):
+        rows[inv.customer_id]["invoices"].append(inv)
+    payments = (db.query(CustomerPayment).options(lazyload("*"))
+                .filter(CustomerPayment.organization_id == org_id, CustomerPayment.customer_id.in_(customer_ids))
+                .all())
+    for pmt in payments:
+        rows[pmt.customer_id]["payments"].append(pmt)
+    by_payment = {pmt.id: pmt.customer_id for pmt in payments}
+    if by_payment:
+        for alloc in (db.query(CustomerPaymentAllocation).options(lazyload("*"))
+                      .filter(CustomerPaymentAllocation.customer_payment_id.in_(list(by_payment)))):
+            rows[by_payment[alloc.customer_payment_id]]["allocs"].setdefault(
+                alloc.customer_payment_id, []).append(alloc)
+    return rows
+
+
+def _aware_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def previous_balance_as_of(db: Session, delivery: Delivery, cust: Customer, ctx: dict | None = None) -> float:
+    """The customer's balance just before this delivery was confirmed, leaving out this
+    order itself: opening balance + invoices dated before then - credit notes and payments
+    dated before then, none of them belonging to this order. Never below 0.
+
+    Display only (no stored snapshot, nothing written); `Customer.outstanding_balance`
+    and the ledger are untouched. Uses confirmed_at, else the delivery's last update."""
+    as_of = _aware_utc(delivery.confirmed_at) or _aware_utc(delivery.updated_at) or datetime.now(timezone.utc)
+    cache = ctx.setdefault("as_of_rows", {}) if ctx is not None else {}
+    if cust.id not in cache:
+        cache.update(_as_of_rows(db, cust.organization_id, {cust.id}))
+    data = cache[cust.id]
+
+    order_id = delivery.sales_order_id
+    own = {inv.id for inv in data["invoices"]
+           if not inv.is_credit_note and ((order_id and inv.order_id == order_id) or inv.delivery_id == delivery.id)}
+
+    def before(moment: datetime | None) -> bool:
+        moment = _aware_utc(moment)
+        return moment is not None and moment < as_of
+
+    balance = float(cust.opening_balance or 0.0)
+    for inv in data["invoices"]:
+        if not before(inv.invoice_date):
+            continue
+        if inv.is_credit_note:
+            if inv.credit_note_for_invoice_id not in own:
+                balance -= float(inv.total or 0.0)
+        elif inv.id not in own and (inv.status or "") not in ("void", "cancelled"):
+            balance += float(inv.total or 0.0)
+    for pmt in data["payments"]:
+        if not before(pmt.received_on):
+            continue
+        if (order_id and pmt.order_id == order_id) or pmt.invoice_id in own:
+            continue  # paid for this order: part of this delivery, not of the earlier balance
+        amount = float(pmt.amount or 0.0)
+        amount -= sum(float(a.amount or 0.0) for a in data["allocs"].get(pmt.id, []) if a.invoice_id in own)
+        balance -= amount
+    return round(max(balance, 0.0), 2)
 
 
 def outstanding_for_order_item(db: Session, item: SalesOrderItem) -> float:
@@ -1386,6 +1475,9 @@ def delivery_list_context(db: Session, deliveries: list[Delivery]) -> dict:
     keep += list(orders.values())
     ctx["credit_views"] = credit_display_service.views(
         db, deliveries[0].organization_id, {o.customer_id for o in orders.values()})
+    finished = {d.customer_id or (orders[d.sales_order_id].customer_id if d.sales_order_id in orders else None)
+                for d in deliveries if d.status in FINISHED_DELIVERY_STATUSES}
+    ctx["as_of_rows"] = _as_of_rows(db, deliveries[0].organization_id, {c for c in finished if c})
     warehouse_ids = {o.warehouse_id for o in orders.values() if o.warehouse_id}
     warehouse_ids |= {d.warehouse_id for d in deliveries if d.warehouse_id}
     if warehouse_ids:

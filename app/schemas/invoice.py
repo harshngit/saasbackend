@@ -164,6 +164,8 @@ class InvoiceOut(BaseModel):
                                 "credit notes and unattached credit on list / detail)")
     @property
     def outstanding_amount(self) -> float:
+        if self.is_credit_note:
+            return 0.0  # a credit note gives value back; it is never money owed
         if self.display_outstanding is not None:
             return self.display_outstanding
         return round((self.total or 0) - (self.amount_paid or 0), 2)
