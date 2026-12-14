@@ -187,6 +187,15 @@ def _order_context(db: Session, orders: list[SalesOrder]) -> dict:
             ctx["direct_payments"].setdefault(pmt.order_id, []).append(pmt)
         if alloc_order_id in id_set:
             ctx["alloc_payments"].setdefault(alloc_order_id, []).append(pmt)
+    # Previous balance of orders whose latest delivery is finished is read as of its
+    # confirmation: every such customer's invoices and payments, in three queries.
+    finished = {}
+    for o in orders:
+        d = _latest(o.deliveries, lambda d, o=o: d.organization_id == o.organization_id and d.status != "cancelled")
+        if o.customer_id and d is not None and d.status in delivery_service.FINISHED_DELIVERY_STATUSES:
+            finished.setdefault(o.organization_id, set()).add(o.customer_id)
+    for org_id, cids in finished.items():
+        ctx.setdefault("as_of_rows", {}).update(delivery_service._as_of_rows(db, org_id, cids))
     # Display-only credit figures for every customer on the page, in three queries.
     for org_id in org_ids:
         ctx.setdefault("credit_views", {}).update(credit_display_service.views(
@@ -202,6 +211,26 @@ def _latest(rows, keep) -> object | None:  # noqa: ANN001
         if keep(row) and (best is None or row.created_at > best.created_at):
             best = row
     return best
+
+
+def _previous_balance(db: Session, order: SalesOrder, cust: Customer | None,
+                      credit_view, ctx: dict | None) -> float:  # noqa: ANN001
+    """The customer's balance before this order, matching GET /deliveries for its delivery:
+    ledger outstanding minus this order's invoices at their credited due (never below 0),
+    or, once the order's latest delivery is finished, the balance as of its confirmation."""
+    if cust is None:
+        return 0.0
+    latest_del = _latest(order.deliveries, lambda d: d.organization_id == order.organization_id
+                         and d.status != "cancelled")
+    if latest_del is not None and latest_del.status in delivery_service.FINISHED_DELIVERY_STATUSES:
+        return delivery_service.previous_balance_as_of(db, latest_del, cust, ctx)
+    own_unpaid = sum(
+        credit_view.invoice_due.get(i.id, max((i.total or 0.0) - (i.amount_paid or 0.0), 0.0))
+        if credit_view is not None else max((i.total or 0.0) - (i.amount_paid or 0.0), 0.0)
+        for i in order.invoices
+        if i.organization_id == order.organization_id and not i.is_credit_note
+    )
+    return round(max(float(cust.outstanding_balance or 0.0) - own_unpaid, 0.0), 2)
 
 
 def _order_out(db: Session, order: SalesOrder, warnings: list[str] | None = None,
@@ -299,8 +328,6 @@ def _order_out(db: Session, order: SalesOrder, warnings: list[str] | None = None
 
     # Populate Financial Summary
     cust = order.customer or (db.get(Customer, order.customer_id) if order.customer_id else None)
-    prev_bal = round(float(cust.outstanding_balance or 0.0), 2) if cust else 0.0
-    out.previous_balance = prev_bal
     out.current_order_amount = round(float(order.total or 0.0), 2)
 
     # Paid / remaining across ALL the order's payable invoices (partial deliveries can give an
@@ -333,6 +360,13 @@ def _order_out(db: Session, order: SalesOrder, warnings: list[str] | None = None
             if shown <= 0.01 and out.current_order_amount > 0:
                 inv_status = "paid"
 
+    # Previous balance = what the customer owed BEFORE this order, the same figure the
+    # delivery endpoints show (delivery_service.previous_pending_balance): the ledger
+    # outstanding already holds this order's own invoices, so they are taken out at their
+    # credited due; a finished delivery shows the balance as of its confirmation.
+    # Display only, nothing written.
+    prev_bal = _previous_balance(db, order, cust, credit_view, ctx)
+    out.previous_balance = prev_bal
     out.total_due = round(prev_bal + out.remaining_balance, 2)
 
     # Populate Enhanced Order Flow Fields

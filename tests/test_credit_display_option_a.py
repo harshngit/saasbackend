@@ -513,3 +513,119 @@ def test_in_progress_delivery_behaviour_unchanged(client):
         # current ledger (1,700) minus this order's 900: every other open due counts
         assert delivery_service.previous_pending_balance(db, d) == 800.0
         assert delivery_service.amount_due(db, d) == 900.0
+
+
+# ------------------------------- order response: previous_balance + remaining = total_due
+# GET /orders/{id} and GET /deliveries/assigned used to show the whole ledger outstanding as
+# previous_balance, which already holds the order's own invoice, so a new Rs 100 order showed
+# previous 100 and total 200. Now they match GET /deliveries for the same delivery.
+
+
+def _partner(db) -> User:
+    return db.query(User).filter(User.email == "owner@credit.example.com").one()
+
+
+def _order_rows(client, order_id, delivery_id):
+    r = client.get("/deliveries/assigned", params={"page_size": 100})
+    assert r.status_code == 200, r.text
+    assigned = {row["id"]: row for row in r.json()["items"]}.get(order_id)
+    r = client.get(f"/orders/{order_id}")
+    assert r.status_code == 200, r.text
+    detail = r.json()
+    r = client.get("/deliveries", params={"page_size": 100})
+    assert r.status_code == 200, r.text
+    deliv = {row["id"]: row for row in r.json()["items"]}[delivery_id]
+    r = client.get(f"/deliveries/by-id/{delivery_id}")
+    assert r.status_code == 200, r.text
+    single = r.json()
+    assert deliv["previous_pending_balance"] == single["previous_pending_balance"]
+    assert deliv["amount_due"] == single["amount_due"]
+    return assigned, detail, deliv
+
+
+def _check(row, deliv, previous, remaining, current):
+    assert row["previous_balance"] == previous
+    assert row["remaining_balance"] == remaining
+    assert row["current_order_amount"] == current
+    assert row["total_due"] == round(previous + remaining, 2)
+    # the same figures as the delivery endpoints
+    assert row["previous_balance"] == deliv["previous_pending_balance"]
+    assert row["remaining_balance"] == deliv["amount_due"]
+
+
+def test_new_order_with_its_invoice_is_not_counted_twice(client):
+    with SessionLocal() as db:
+        org = _org(db)
+        cust = _customer(db, org, "tester new order")
+        o = _order(db, org, cust, 100, NOW, partner=_partner(db).id)
+        _invoice(db, org, cust, o, 100, 0, NOW)
+        d = _delivery(db, org, cust, o)
+        _close(db, cust)
+        assert cust.outstanding_balance == 100
+        ids = o.id, d.id
+    assigned, detail, deliv = _order_rows(client, *ids)
+    assert assigned is not None
+    for row in (assigned, detail):
+        _check(row, deliv, previous=0.0, remaining=100.0, current=100.0)
+        assert row["total_due"] == 100.0  # was 200
+
+
+def test_other_open_invoices_are_previous_balance_once(client):
+    with SessionLocal() as db:
+        org = _org(db)
+        cust = _customer(db, org, "other open dues")
+        o_old = _order(db, org, cust, 600, PAST)
+        _invoice(db, org, cust, o_old, 600, 100, PAST)                 # 500 still due
+        o = _order(db, org, cust, 900, NOW, partner=_partner(db).id)
+        _invoice(db, org, cust, o, 900, 0, NOW)
+        d = _delivery(db, org, cust, o)
+        _close(db, cust)
+        assert cust.outstanding_balance == 1400
+        ids = o.id, d.id
+    assigned, detail, deliv = _order_rows(client, *ids)
+    for row in (assigned, detail):
+        _check(row, deliv, previous=500.0, remaining=900.0, current=900.0)
+        assert row["total_due"] == 1400.0  # = ledger outstanding, not 2,300
+
+
+def test_order_with_credit_adds_up_to_the_ledger(client):
+    with SessionLocal() as db:
+        org = _org(db)
+        cust = _customer(db, org, "with credit")
+        o_old = _order(db, org, cust, 200, PAST)
+        _invoice(db, org, cust, o_old, 200, 0, PAST)
+        _advance(cust, 300)                                             # unattached credit
+        o = _order(db, org, cust, 500, NOW, partner=_partner(db).id)
+        _invoice(db, org, cust, o, 500, 0, NOW)
+        d = _delivery(db, org, cust, o)
+        _close(db, cust)
+        assert cust.outstanding_balance == 400
+        ids = o.id, d.id
+    assigned, detail, deliv = _order_rows(client, *ids)
+    for row in (assigned, detail):
+        # credit 300 clears the old 200 first, the other 100 comes off this order
+        _check(row, deliv, previous=0.0, remaining=400.0, current=500.0)
+        assert row["total_due"] == 400.0
+
+
+def test_delivered_order_previous_balance_as_of_confirmation(client):
+    with SessionLocal() as db:
+        org = _org(db)
+        cust = _customer(db, org, "delivered order", opening=100)
+        o_old = _order(db, org, cust, 300, PAST)
+        _invoice(db, org, cust, o_old, 300, 0, PAST)
+        o = _order(db, org, cust, 500, PAST + timedelta(days=2), partner=_partner(db).id)
+        o.fulfilment_status = "partially_delivered"                     # still on the partner's list
+        _invoice(db, org, cust, o, 500, 0, PAST + timedelta(days=2))
+        d = _delivered(db, org, cust, o, PAST + timedelta(days=3))
+        o_later = _order(db, org, cust, 999, PAST + timedelta(days=5))  # after: not "previous"
+        _invoice(db, org, cust, o_later, 999, 0, PAST + timedelta(days=5))
+        _close(db, cust)
+        assert cust.outstanding_balance == 1899
+        ids = o.id, d.id
+    assigned, detail, deliv = _order_rows(client, *ids)
+    assert assigned is not None
+    for row in (assigned, detail):
+        # 100 opening + 300 old invoice before the confirmation
+        _check(row, deliv, previous=400.0, remaining=500.0, current=500.0)
+        assert row["total_due"] == 900.0
