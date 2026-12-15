@@ -333,14 +333,23 @@ def _receivables_payables(
     )
     if customer_ids:
         invoices = invoices.filter(Invoice.customer_id.in_(customer_ids))
+    # Each invoice's due as GET /invoices shows it (credit_display_service): total - paid -
+    # credit notes against it, less the customer's unattached credit; walk-ins total - paid.
+    from app.services import credit_display_service
+
+    open_invoices = invoices.with_entities(
+        Invoice.id, Invoice.invoice_date, Invoice.customer_id, Invoice.total, Invoice.amount_paid
+    ).all()
+    credit = credit_display_service.views(db, eff_org, {inv.customer_id for inv in open_invoices})
     overdue_receivables = 0.0
-    for issued, inv_customer_id, total, amount_paid in invoices.with_entities(
-        Invoice.invoice_date, Invoice.customer_id, Invoice.total, Invoice.amount_paid
-    ):
+    for inv in open_invoices:
+        issued = inv.invoice_date
         if issued.tzinfo is None:
             issued = issued.replace(tzinfo=timezone.utc)
-        if (now - issued).days > _due_days(by_id.get(inv_customer_id)):
-            overdue_receivables += max((total or 0) - (amount_paid or 0), 0)
+        if (now - issued).days > _due_days(by_id.get(inv.customer_id)):
+            view = credit.get(inv.customer_id)
+            shown = view.due_for_invoice(inv) if view is not None else None
+            overdue_receivables += max((inv.total or 0) - (inv.amount_paid or 0), 0) if shown is None else shown
 
     purchases = db.query(PurchaseInvoice).filter(
         PurchaseInvoice.organization_id == eff_org,

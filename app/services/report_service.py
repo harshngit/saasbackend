@@ -1108,8 +1108,17 @@ def _customer_outstanding(db: Session, org_id: str, df: datetime | None, dt: dat
     customers_set = set()
     age_buckets = {"0_30": 0.0, "31_60": 0.0, "61_90": 0.0, "90_plus": 0.0}
 
+    # Each invoice's due exactly as GET /invoices shows it: total - paid - credit notes
+    # against it (approved returns), less the customer's unattached credit (advances),
+    # oldest invoice first. Walk-in invoices have no ledger: total - paid.
+    from app.services import credit_display_service
+
+    credit = credit_display_service.views(db, org_id, {inv.customer_id for inv in invoices})
+
     for inv in invoices:
-        outstanding = round(max(inv.total - inv.amount_paid, 0.0), 2)
+        view = credit.get(inv.customer_id)
+        shown = view.due_for_invoice(inv) if view is not None else None
+        outstanding = round(max(inv.total - inv.amount_paid, 0.0), 2) if shown is None else shown
         if outstanding <= 0:
             continue
 
