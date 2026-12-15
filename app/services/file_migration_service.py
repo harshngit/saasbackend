@@ -60,10 +60,21 @@ def _filename(model_name: str, column: str, content_type: str) -> str:
     return f"{model_name.lower()}-{column}.{_EXTENSIONS.get(content_type, 'bin')}"
 
 
-def _convert_model(db, model_name: str, model, single_columns, list_columns) -> int:
+def _convert_model(db, model_name: str, model, single_columns, list_columns,
+                   dry_run: bool = False, records: list | None = None) -> int:
     """Convert one model's rows. Raises on failure — the caller decides what
-    that means for the rest of the run (see convert_inline_uploads)."""
+    that means for the rest of the run (see convert_inline_uploads).
+
+    dry_run: nothing is stored or changed; each value that would be converted is only
+    recorded. records (optional): one dict per converted value -- model, row id, column,
+    size, content type and the old value -- so the caller can keep a backup."""
     converted = 0
+
+    def note(row, column, value, content, content_type, new):  # noqa: ANN001,ANN202
+        if records is not None:
+            records.append({"model": model_name, "id": row.id, "column": column, "chars": len(value),
+                            "bytes": len(content), "content_type": content_type, "new": new, "old": value})
+
     for row in db.query(model).all():
         org_id = getattr(row, "organization_id", None) or getattr(row, "id", None)
 
@@ -75,9 +86,12 @@ def _convert_model(db, model_name: str, model, single_columns, list_columns) -> 
             if decoded is None:
                 continue
             content, content_type = decoded
-            setattr(row, column, save_bytes(
+            new = None if dry_run else save_bytes(
                 db, org_id, content, _filename(model_name, column, content_type), content_type
-            ))
+            )
+            note(row, column, value, content, content_type, new)
+            if not dry_run:
+                setattr(row, column, new)
             converted += 1
 
         for column in list_columns:
@@ -95,16 +109,17 @@ def _convert_model(db, model_name: str, model, single_columns, list_columns) -> 
                     rebuilt.append(entry)
                     continue
                 content, content_type = decoded
-                url = save_bytes(
+                url = None if dry_run else save_bytes(
                     db, org_id, content,
                     (entry.get("name") if isinstance(entry, dict) else None)
                     or _filename(model_name, column, content_type),
                     content_type,
                 )
+                note(row, column, target, content, content_type, url)
                 rebuilt.append(url if isinstance(entry, str) else {**entry, "url": url})
                 changed = True
                 converted += 1
-            if changed:
+            if changed and not dry_run:
                 # Reassign wholesale — SQLAlchemy does not track in-place
                 # mutation of a JSON column.
                 setattr(row, column, rebuilt)
@@ -116,7 +131,8 @@ class ConversionResult(NamedTuple):
     failed_models: list[str]
 
 
-def convert_inline_uploads() -> ConversionResult:
+def convert_inline_uploads(dry_run: bool = False, only: set[str] | None = None,
+                           records: list | None = None, before_commit=None) -> ConversionResult:  # noqa: ANN001
     """Replace every stored `data:` URL with a link to a stored file.
 
     Each model in TARGETS gets its own failure boundary: a model that raises
@@ -126,6 +142,11 @@ def convert_inline_uploads() -> ConversionResult:
     (rather than raising) so both the startup step and the CLI entry point
     (app/scripts/convert_inline_uploads.py) can report exactly what happened;
     the CLI turns a non-empty `failed_models` into a non-zero exit status.
+
+    dry_run: nothing is written (every model is rolled back); `records` lists what would
+    be converted. only: model names to convert (e.g. {"Category"}); None = all TARGETS.
+    before_commit(model_records): called with a model's records just before its commit,
+    e.g. to save the old values to a backup file -- if it raises, that model is rolled back.
     """
     from app import models
     from app.core.database import SessionLocal
@@ -135,18 +156,29 @@ def convert_inline_uploads() -> ConversionResult:
     failed: list[str] = []
     try:
         for model_name, single_columns, list_columns in TARGETS:
+            if only is not None and model_name not in only:
+                continue
             model = getattr(models, model_name, None)
             if model is None:
                 continue
+            model_records: list = []
             try:
-                converted += _convert_model(db, model_name, model, single_columns, list_columns)
-                db.commit()
+                converted += _convert_model(db, model_name, model, single_columns, list_columns,
+                                            dry_run=dry_run, records=model_records)
+                if dry_run:
+                    db.rollback()
+                else:
+                    if before_commit is not None and model_records:
+                        before_commit(model_records)
+                    db.commit()
+                if records is not None:
+                    records.extend(model_records)
             except Exception:  # noqa: BLE001
                 db.rollback()
                 failed.append(model_name)
                 logger.exception("Inline-upload conversion failed for model %s — other models still ran", model_name)
         if converted:
-            logger.info("Converted %d inline uploads into stored files", converted)
+            logger.info("%s %d inline uploads into stored files", "Would convert" if dry_run else "Converted", converted)
         if failed:
             logger.warning("Inline-upload conversion had failures for: %s", ", ".join(failed))
     finally:

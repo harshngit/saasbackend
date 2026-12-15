@@ -17,7 +17,7 @@ from fastapi import HTTPException, status
 
 from app.core import business_time
 from sqlalchemy import func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, lazyload, selectinload
 
 from app.models import (
     Attendance,
@@ -219,6 +219,12 @@ def _delivery_ref(delivery) -> DeliveryRef | None:  # noqa: ANN001
     return DeliveryRef(id=delivery.id, delivery_number=delivery.delivery_note_number)
 
 
+# Rows here are read for their own columns (and an order's / delivery's customer name),
+# so none of the models' eager relationships is loaded: a customer's collections, an
+# order's items, an invoice chain... would otherwise come along with every row.
+_ORDER_WITH_CUSTOMER = (lazyload("*"), joinedload(SalesOrder.customer).lazyload("*"))
+
+
 def _their_orders(db: Session, staff: User):
     """Orders this employee is answerable for: they raised it, they are its
     salesperson, or it is out for their delivery."""
@@ -275,11 +281,11 @@ def _payments_for(db: Session, staff: User, order_ids: list[str], df=None, dt=No
         query = query.filter(CustomerPayment.received_on >= df)
     if dt is not None:
         query = query.filter(CustomerPayment.received_on <= dt)
-    return query.order_by(CustomerPayment.received_on.desc()).all()
+    return query.options(lazyload("*")).order_by(CustomerPayment.received_on.desc()).all()
 
 
 def _attendance_activity(db: Session, staff: User, df: datetime, dt: datetime) -> list[StaffActivity]:
-    rows = db.query(Attendance).filter(
+    rows = db.query(Attendance).options(lazyload("*")).filter(
         Attendance.user_id == staff.id,
         Attendance.day >= _local_day(df),
         Attendance.day <= _local_day(dt),
@@ -314,6 +320,7 @@ def _vehicle_badge(db, staff, loading, open_deliveries):  # noqa: ANN001
                 Delivery.delivery_partner_id == staff.id,
                 Delivery.vehicle_id.isnot(None),
             )
+            .options(lazyload("*"))
             .order_by(Delivery.updated_at.desc())
             .first()
         )
@@ -348,7 +355,7 @@ def _sales_blocks(db: Session, staff: User, start: date, end: date, df: datetime
 
     in_period = sales_orders.filter(
         SalesOrder.created_at >= df, SalesOrder.created_at <= dt
-    ).order_by(SalesOrder.created_at).all()
+    ).options(*_ORDER_WITH_CUSTOMER).order_by(SalesOrder.created_at).all()
 
     def order_day(order: SalesOrder) -> date:
         return _local_day(order.order_date or order.created_at)
@@ -362,14 +369,21 @@ def _sales_blocks(db: Session, staff: User, start: date, end: date, df: datetime
         .order_by(Customer.created_at.desc())
     )
     assigned_total = customers.count()
+    assigned_rows = customers.options(lazyload("*")).limit(ASSIGNED_ROWS).all()
 
-    # Last order per customer, so the list can show it without a query each.
+    # Last order per listed customer, in one grouped query: the latest order date (else
+    # created time) of their sale orders, as the organization's calendar day. The latest
+    # moment is also the latest local day, so this is the day the old per-order loop found.
     last_order: dict[str, date] = {}
-    for order in sales_orders.all():
-        if order.customer_id:
-            day = order_day(order)
-            if order.customer_id not in last_order or day > last_order[order.customer_id]:
-                last_order[order.customer_id] = day
+    if assigned_rows:
+        for customer_id, latest in (
+            sales_orders.filter(SalesOrder.customer_id.in_([c.id for c in assigned_rows]))
+            .with_entities(SalesOrder.customer_id,
+                           func.max(func.coalesce(SalesOrder.order_date, SalesOrder.created_at)))
+            .group_by(SalesOrder.customer_id)
+        ):
+            if customer_id and latest is not None:
+                last_order[customer_id] = _local_day(latest)
 
     by_day_amount: dict[str, float] = defaultdict(float)
     by_day_count: dict[str, int] = defaultdict(int)
@@ -378,7 +392,8 @@ def _sales_blocks(db: Session, staff: User, start: date, end: date, df: datetime
         by_day_amount[key] += order.total or 0
         by_day_count[key] += 1
 
-    recent = _their_orders(db, staff).order_by(SalesOrder.created_at.desc()).limit(RECENT_ORDERS).all()
+    recent = (_their_orders(db, staff).options(*_ORDER_WITH_CUSTOMER)
+              .order_by(SalesOrder.created_at.desc()).limit(RECENT_ORDERS).all())
 
     feed = [
         StaffActivity(
@@ -495,7 +510,7 @@ def _sales_blocks(db: Session, staff: User, start: date, end: date, df: datetime
                     next_followup_map[customer.id].isoformat() if customer.id in next_followup_map else None
                 ),
             )
-            for customer in customers.limit(ASSIGNED_ROWS).all()
+            for customer in assigned_rows
         ],
         "recent_activity": _sorted_feed(feed),
     }
@@ -517,6 +532,7 @@ def _delivery_blocks(db: Session, staff: User, start: date, end: date, df: datet
             Delivery.organization_id == staff.organization_id,
             Delivery.delivery_partner_id == staff.id,
         )
+        .options(lazyload("*"), selectinload(Delivery.customer).lazyload("*"))
         .order_by(Delivery.created_at.desc())
         .all()
     )
@@ -528,7 +544,7 @@ def _delivery_blocks(db: Session, staff: User, start: date, end: date, df: datet
     in_period = [d for d in deliveries if start <= delivery_day(d) <= end]
     orders = {
         order.id: order
-        for order in db.query(SalesOrder).filter(
+        for order in db.query(SalesOrder).options(lazyload("*")).filter(
             SalesOrder.id.in_([d.sales_order_id for d in deliveries if d.sales_order_id] or [""])
         )
     }
@@ -679,6 +695,7 @@ def _generic_blocks(db: Session, staff: User, start: date, end: date, df: dateti
     in_period = (
         _their_orders(db, staff)
         .filter(SalesOrder.created_at >= df, SalesOrder.created_at <= dt)
+        .options(*_ORDER_WITH_CUSTOMER)
         .all()
     )
     present = (

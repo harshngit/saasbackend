@@ -179,7 +179,7 @@ class Settings(BaseSettings):
     # the due time; "overdue" once it is FOLLOW_UP_OVERDUE_AFTER_MINUTES past it. Overdue
     # follow-ups older than FOLLOW_UP_OVERDUE_LOOKBACK_DAYS are not reminded (no backlog flood).
     follow_up_reminders_enabled: bool = True
-    follow_up_reminder_interval_seconds: int = 300
+    follow_up_reminder_interval_seconds: int = 900  # 15 min: each sweep reads the DB
     follow_up_due_lead_minutes: int = 30
     follow_up_overdue_after_minutes: int = 60
     follow_up_overdue_lookback_days: int = 7
