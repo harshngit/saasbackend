@@ -81,6 +81,16 @@ REPORT_TYPES = {
     "notes-to-balance-sheet",
 }
 
+# Reports over a period that, called with no date range at all, cover the current month
+# (1st of the month to today, in the firm's timezone), as the reports screen shows by
+# default: with no range they read every row the firm ever had, which on a year of data
+# used more memory than the container has. (The other period reports still read all time
+# when no range is given.)
+PERIOD_REPORTS = {
+    "daily-transaction",
+    "sales",
+}
+
 # --------------------------------- Registry ---------------------------------
 
 REPORT_REGISTRY: dict[str, dict[str, Any]] = {
@@ -278,6 +288,12 @@ def get_org_timezone(db: Session, org_id: str) -> ZoneInfo:
     return business_time.org_timezone(db, org_id)
 
 
+def default_period(db: Session, org_id: str) -> tuple[str, str]:
+    """This month so far in the firm's timezone, as (YYYY-MM-DD, YYYY-MM-DD)."""
+    today = datetime.now(get_org_timezone(db, org_id)).date()
+    return today.replace(day=1).isoformat(), today.isoformat()
+
+
 def _range(
     date_from: str | None,
     date_to: str | None,
@@ -335,6 +351,18 @@ def _paginate(rows: list[dict[str, Any]], page: int, page_size: int) -> tuple[li
     return paged_rows, pagination
 
 
+def _page_meta(total: int, page: int, page_size: int) -> dict[str, int]:
+    """The pagination block _paginate returns, for rows paged in SQL."""
+    page_size = max(1, min(page_size, 10000))
+    page = max(1, page)
+    return {
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": math.ceil(total / page_size) if total > 0 else 0,
+    }
+
+
 def _expense_vendor_name(expense: Expense) -> str | None:
     """`Expense.vendor` is the Supplier relationship; reports show its name, else the payee."""
     return expense.vendor.name if expense.vendor else expense.payee_name
@@ -364,7 +392,18 @@ def _daily_transaction(db: Session, org_id: str, df: datetime | None, dt: dateti
         ~Invoice.status.in_(("void", "cancelled")),
     )
     inv_q = _between(inv_q, Invoice.invoice_date, df, dt)
-    invoices = inv_q.all()
+    # Columns only (with the customer's name): full invoices dragged their lines, order and
+    # products along, for every invoice in the range.
+    inv_cust = aliased(Customer)
+    invoices = (
+        inv_q.outerjoin(inv_cust, inv_cust.id == Invoice.customer_id)
+        .with_entities(
+            Invoice.id, Invoice.invoice_date, Invoice.invoice_number, Invoice.walk_in_name, Invoice.total,
+            Invoice.payment_status, inv_cust.id.label("cust_pk"), inv_cust.name.label("cust_name"),
+        )
+        .order_by(Invoice.invoice_date.desc(), Invoice.id.desc())
+        .all()
+    )
 
     # Purchases (Accrual Purchases)
     purch_q = db.query(SupplierInvoice).filter(
@@ -379,7 +418,20 @@ def _daily_transaction(db: Session, org_id: str, df: datetime | None, dt: dateti
         CustomerPayment.organization_id == org_id,
     )
     pay_in_q = _between(pay_in_q, CustomerPayment.received_on, df, dt)
-    customer_payments = pay_in_q.all()
+    # Columns only: a full payment loaded its invoice (with that invoice's order and lines),
+    # collector, splits and allocations, and the party name took one query per payment.
+    pay_cust = aliased(Customer)
+    customer_payments = (
+        pay_in_q.outerjoin(pay_cust, pay_cust.id == CustomerPayment.customer_id)
+        .with_entities(
+            CustomerPayment.id, CustomerPayment.customer_id, CustomerPayment.received_on, CustomerPayment.reference,
+            CustomerPayment.receipt_number, CustomerPayment.amount, CustomerPayment.payment_mode,
+            pay_cust.id.label("cust_pk"), pay_cust.business_name.label("cust_business_name"),
+            pay_cust.name.label("cust_name"),
+        )
+        .order_by(CustomerPayment.received_on.desc(), CustomerPayment.id.desc())
+        .all()
+    )
 
     # Supplier Payments (Cash Outflow)
     pay_out_q = db.query(SupplierPayment).filter(
@@ -404,7 +456,7 @@ def _daily_transaction(db: Session, org_id: str, df: datetime | None, dt: dateti
     all_rows = []
 
     for inv in invoices:
-        party_name = inv.customer.name if inv.customer else (inv.walk_in_name or "Walk-in")
+        party_name = inv.cust_name if inv.cust_pk is not None else (inv.walk_in_name or "Walk-in")
         all_rows.append({
             "source_id": inv.id,
             "date": inv.invoice_date.date().isoformat() if hasattr(inv.invoice_date, "date") else str(inv.invoice_date)[:10],
@@ -432,8 +484,9 @@ def _daily_transaction(db: Session, org_id: str, df: datetime | None, dt: dateti
         })
 
     for cp in customer_payments:
-        cust = db.get(Customer, cp.customer_id) if cp.customer_id else None
-        party_name = (cust.business_name or cust.name) if cust else "Unknown Customer"
+        party_name = (
+            (cp.cust_business_name or cp.cust_name) if (cp.customer_id and cp.cust_pk is not None) else "Unknown Customer"
+        )
         all_rows.append({
             "source_id": cp.id,
             "date": cp.received_on.date().isoformat() if hasattr(cp.received_on, "date") else str(cp.received_on)[:10],
@@ -591,7 +644,8 @@ def _sales(db: Session, org_id: str, df: datetime | None, dt: datetime | None, p
             or_(SalesOrder.salesperson_id == salesperson_id, Invoice.created_by == salesperson_id)
         )
     if product_id:
-        q = q.join(InvoiceItem, InvoiceItem.invoice_id == Invoice.id).filter(InvoiceItem.product_id == product_id)
+        # One row per invoice (a join to its lines repeated an invoice with two lines of it).
+        q = q.filter(Invoice.id.in_(select(InvoiceItem.invoice_id).where(InvoiceItem.product_id == product_id)))
     if warehouse_id:
         # An invoice ships from its delivery's warehouse; without a delivery (or when the
         # delivery has none) it falls back to the warehouse its sales order is promised from.
@@ -627,27 +681,42 @@ def _sales(db: Session, org_id: str, df: datetime | None, dt: datetime | None, p
             )
         )
 
-    invoices = q.order_by(Invoice.invoice_date.desc(), Invoice.id.desc()).all()
+    # Only the columns the report reads. Loading full Invoice rows pulled each invoice's
+    # lines, customer, order (with its lines, products, salesperson and creator) into memory
+    # for every invoice in the range: hundreds of MB for a year of invoices.
+    order = (Invoice.invoice_date.desc(), Invoice.id.desc())
+    light = q.with_entities(
+        Invoice.id, Invoice.invoice_date, Invoice.total, Invoice.amount_paid, Invoice.tax, Invoice.discount,
+    ).order_by(*order).all()
 
-    total_sales = round(sum(i.total for i in invoices), 2)
-    total_paid = round(sum(i.amount_paid for i in invoices), 2)
-    total_outstanding = round(sum(max(i.total - i.amount_paid, 0.0) for i in invoices), 2)
-    total_tax = round(sum(i.tax for i in invoices), 2)
-    total_discount = round(sum(i.discount for i in invoices), 2)
+    total_sales = round(sum(i.total for i in light), 2)
+    total_paid = round(sum(i.amount_paid for i in light), 2)
+    total_outstanding = round(sum(max(i.total - i.amount_paid, 0.0) for i in light), 2)
+    total_tax = round(sum(i.tax for i in light), 2)
+    total_discount = round(sum(i.discount for i in light), 2)
 
     summary = {
         "total_sales": total_sales,
-        "total_invoices": len(invoices),
+        "total_invoices": len(light),
         "total_paid": total_paid,
         "total_outstanding": total_outstanding,
         "total_tax": total_tax,
         "total_discount": total_discount,
     }
 
+    cust = aliased(Customer)
+    so = aliased(SalesOrder)
+    sp_user = aliased(User)
+
     if group_by == "customer":
         cust_map: dict[str, dict[str, Any]] = defaultdict(lambda: {"invoice_count": 0, "net_sales": 0.0, "collected": 0.0, "outstanding": 0.0})
-        for i in invoices:
-            name = (i.customer.business_name or i.customer.name) if i.customer else (i.walk_in_name or "Walk-in")
+        for i in (
+            q.outerjoin(cust, cust.id == Invoice.customer_id)
+            .with_entities(cust.id.label("cust_pk"), cust.business_name, cust.name, Invoice.walk_in_name,
+                           Invoice.total, Invoice.amount_paid)
+            .order_by(*order)
+        ):
+            name = (i.business_name or i.name) if i.cust_pk is not None else (i.walk_in_name or "Walk-in")
             cust_map[name]["invoice_count"] += 1
             cust_map[name]["net_sales"] = round(cust_map[name]["net_sales"] + i.total, 2)
             cust_map[name]["collected"] = round(cust_map[name]["collected"] + i.amount_paid, 2)
@@ -661,22 +730,27 @@ def _sales(db: Session, org_id: str, df: datetime | None, dt: datetime | None, p
             {"key": "collected", "label": "Collected", "type": "currency"},
             {"key": "outstanding", "label": "Outstanding", "type": "currency"},
         ]
+        paged_rows, pagination = _paginate(rows, page, page_size)
 
     elif group_by == "salesperson":
         sp_map: dict[str, dict[str, Any]] = defaultdict(lambda: {"transaction_count": 0, "sales_value": 0.0})
+        sp_rows = (
+            q.outerjoin(so, so.id == Invoice.order_id)
+            .outerjoin(sp_user, sp_user.id == so.salesperson_id)
+            .with_entities(sp_user.id.label("sp_pk"), sp_user.name.label("sp_name"), Invoice.created_by, Invoice.total)
+            .order_by(*order)
+            .all()
+        )
         # One lookup for every creator needed as a fallback, instead of one per invoice.
-        creator_ids = {
-            i.created_by for i in invoices
-            if i.created_by and not (i.order and i.order.salesperson)
-        }
+        creator_ids = {i.created_by for i in sp_rows if i.created_by and i.sp_pk is None}
         creator_names = (
             dict(db.query(User.id, User.name).filter(User.id.in_(creator_ids)).all())
             if creator_ids else {}
         )
-        for i in invoices:
+        for i in sp_rows:
             sp_name = "Unassigned"
-            if i.order and i.order.salesperson:
-                sp_name = i.order.salesperson.name
+            if i.sp_pk is not None:
+                sp_name = i.sp_name
             elif i.created_by and i.created_by in creator_names:
                 sp_name = creator_names[i.created_by]
             sp_map[sp_name]["transaction_count"] += 1
@@ -688,27 +762,40 @@ def _sales(db: Session, org_id: str, df: datetime | None, dt: datetime | None, p
             {"key": "transaction_count", "label": "Transactions", "type": "number"},
             {"key": "sales_value", "label": "Sales Value", "type": "currency"},
         ]
+        paged_rows, pagination = _paginate(rows, page, page_size)
 
     elif group_by == "product":
         prod_map: dict[str, dict[str, Any]] = defaultdict(lambda: {"quantity_sold": 0.0, "sales_value": 0.0, "cogs": 0.0, "gross_profit": 0.0})
-        for i in invoices:
-            for item in i.items:
-                if product_id and item.product_id != product_id:
-                    continue
-                p_name = item.product_name or (item.product.name if item.product else "Unknown Product")
-                qty = float(item.quantity or 0)
-                val = float(item.line_total or (qty * (item.unit_price or 0)))
-                # derive cost price strictly from SalesOrderItem snapshot (never fabricate catalog pricing)
-                cost = 0.0
-                if item.order_item_id:
-                    so_item = db.get(SalesOrderItem, item.order_item_id)
-                    if so_item and so_item.cost_price is not None and so_item.cost_price > 0:
-                        cost = round(so_item.cost_price * qty, 2)
+        item_prod = aliased(Product)
+        so_item = aliased(SalesOrderItem)
+        line_q = (
+            q.join(InvoiceItem, InvoiceItem.invoice_id == Invoice.id)
+            .outerjoin(item_prod, item_prod.id == InvoiceItem.product_id)
+            .outerjoin(so_item, so_item.id == InvoiceItem.order_item_id)
+            .with_entities(
+                InvoiceItem.product_id, InvoiceItem.product_name, item_prod.id.label("prod_pk"),
+                item_prod.name.label("prod_name"), InvoiceItem.quantity, InvoiceItem.line_total,
+                InvoiceItem.unit_price, InvoiceItem.order_item_id, so_item.id.label("so_item_pk"),
+                so_item.cost_price,
+            )
+            .order_by(*order)
+        )
+        if product_id:
+            line_q = line_q.filter(InvoiceItem.product_id == product_id)
+        for item in line_q:
+            p_name = item.product_name or (item.prod_name if item.prod_pk is not None else "Unknown Product")
+            qty = float(item.quantity or 0)
+            val = float(item.line_total or (qty * (item.unit_price or 0)))
+            # derive cost price strictly from SalesOrderItem snapshot (never fabricate catalog pricing)
+            cost = 0.0
+            if item.order_item_id and item.so_item_pk is not None:
+                if item.cost_price is not None and item.cost_price > 0:
+                    cost = round(item.cost_price * qty, 2)
 
-                prod_map[p_name]["quantity_sold"] = round(prod_map[p_name]["quantity_sold"] + qty, 2)
-                prod_map[p_name]["sales_value"] = round(prod_map[p_name]["sales_value"] + val, 2)
-                prod_map[p_name]["cogs"] = round(prod_map[p_name]["cogs"] + cost, 2)
-                prod_map[p_name]["gross_profit"] = round(prod_map[p_name]["sales_value"] - prod_map[p_name]["cogs"], 2)
+            prod_map[p_name]["quantity_sold"] = round(prod_map[p_name]["quantity_sold"] + qty, 2)
+            prod_map[p_name]["sales_value"] = round(prod_map[p_name]["sales_value"] + val, 2)
+            prod_map[p_name]["cogs"] = round(prod_map[p_name]["cogs"] + cost, 2)
+            prod_map[p_name]["gross_profit"] = round(prod_map[p_name]["sales_value"] - prod_map[p_name]["cogs"], 2)
 
         rows = [{"product": k, **v} for k, v in sorted(prod_map.items(), key=lambda x: x[1]["sales_value"], reverse=True)]
         columns = [
@@ -718,16 +805,34 @@ def _sales(db: Session, org_id: str, df: datetime | None, dt: datetime | None, p
             {"key": "cogs", "label": "COGS", "type": "currency"},
             {"key": "gross_profit", "label": "Gross Profit", "type": "currency"},
         ]
+        paged_rows, pagination = _paginate(rows, page, page_size)
 
     else:  # transaction
-        rows = [
+        # Totals come from the light rows above; only the requested page is read in full.
+        pagination = _page_meta(len(light), page, page_size)
+        page_q = (
+            q.outerjoin(cust, cust.id == Invoice.customer_id)
+            .outerjoin(so, so.id == Invoice.order_id)
+            .outerjoin(sp_user, sp_user.id == so.salesperson_id)
+            .with_entities(
+                Invoice.id, Invoice.invoice_number, Invoice.invoice_date, Invoice.walk_in_name,
+                cust.id.label("cust_pk"), cust.business_name, cust.name,
+                so.id.label("order_pk"), so.order_number, sp_user.id.label("sp_pk"), sp_user.name.label("sp_name"),
+                Invoice.subtotal, Invoice.discount, Invoice.tax, Invoice.total, Invoice.amount_paid,
+                Invoice.payment_status, Invoice.status,
+            )
+            .order_by(*order)
+            .offset((pagination["page"] - 1) * pagination["page_size"])
+            .limit(pagination["page_size"])
+        )
+        paged_rows = [
             {
                 "invoice_id": i.id,
                 "invoice_number": i.invoice_number,
                 "invoice_date": i.invoice_date.date().isoformat() if hasattr(i.invoice_date, "date") else str(i.invoice_date)[:10],
-                "customer": (i.customer.business_name or i.customer.name) if i.customer else (i.walk_in_name or "Walk-in"),
-                "order_number": i.order.order_number if i.order else None,
-                "salesperson": i.order.salesperson.name if (i.order and i.order.salesperson) else None,
+                "customer": (i.business_name or i.name) if i.cust_pk is not None else (i.walk_in_name or "Walk-in"),
+                "order_number": i.order_number if i.order_pk is not None else None,
+                "salesperson": i.sp_name if (i.order_pk is not None and i.sp_pk is not None) else None,
                 "subtotal": round(i.subtotal, 2),
                 "discount": round(i.discount, 2),
                 "tax": round(i.tax, 2),
@@ -736,7 +841,7 @@ def _sales(db: Session, org_id: str, df: datetime | None, dt: datetime | None, p
                 "outstanding": round(max(i.total - i.amount_paid, 0.0), 2),
                 "payment_status": i.payment_status or i.status,
             }
-            for i in invoices
+            for i in page_q
         ]
         columns = [
             {"key": "invoice_number", "label": "Invoice #", "type": "reference"},
@@ -753,11 +858,9 @@ def _sales(db: Session, org_id: str, df: datetime | None, dt: datetime | None, p
             {"key": "payment_status", "label": "Status", "type": "status"},
         ]
 
-    paged_rows, pagination = _paginate(rows, page, page_size)
-
     # Chart data
     daily_sales: dict[str, float] = defaultdict(float)
-    for i in invoices:
+    for i in light:
         d_str = i.invoice_date.date().isoformat() if hasattr(i.invoice_date, "date") else str(i.invoice_date)[:10]
         daily_sales[d_str] += i.total
 
@@ -985,7 +1088,19 @@ def _customer_outstanding(db: Session, org_id: str, df: datetime | None, dt: dat
             )
         )
 
-    invoices = q.order_by(Invoice.invoice_date.asc(), Invoice.id.asc()).all()
+    # Columns only (with the customer's), not full invoices with their lines and orders.
+    oc = aliased(Customer)
+    invoices = (
+        q.outerjoin(oc, oc.id == Invoice.customer_id)
+        .with_entities(
+            Invoice.id, Invoice.customer_id, Invoice.invoice_number, Invoice.invoice_date, Invoice.due_date,
+            Invoice.total, Invoice.amount_paid, Invoice.walk_in_name, Invoice.walk_in_phone,
+            oc.id.label("cust_pk"), oc.business_name.label("cust_business_name"), oc.name.label("cust_name"),
+            oc.phone.label("cust_phone"), oc.credit_limit.label("cust_credit_limit"),
+        )
+        .order_by(Invoice.invoice_date.asc(), Invoice.id.asc())
+        .all()
+    )
 
     rows = []
     total_outstanding = 0.0
@@ -1026,12 +1141,12 @@ def _customer_outstanding(db: Session, org_id: str, df: datetime | None, dt: dat
         if ageing_bucket and bucket != ageing_bucket:
             continue
 
-        cust = inv.customer
+        cust = inv.cust_pk is not None
         rows.append({
             "invoice_id": inv.id,
             "customer_id": inv.customer_id,
-            "customer": (cust.business_name or cust.name) if cust else (inv.walk_in_name or "Walk-in"),
-            "phone": cust.phone if cust else inv.walk_in_phone,
+            "customer": (inv.cust_business_name or inv.cust_name) if cust else (inv.walk_in_name or "Walk-in"),
+            "phone": inv.cust_phone if cust else inv.walk_in_phone,
             "invoice_number": inv.invoice_number,
             "invoice_date": inv.invoice_date.date().isoformat() if hasattr(inv.invoice_date, "date") else str(inv.invoice_date)[:10],
             "due_date": inv.due_date.date().isoformat() if (inv.due_date and hasattr(inv.due_date, "date")) else (str(inv.due_date)[:10] if inv.due_date else None),
@@ -1040,7 +1155,7 @@ def _customer_outstanding(db: Session, org_id: str, df: datetime | None, dt: dat
             "outstanding": outstanding,
             "days_overdue": days_overdue,
             "ageing_bucket": bucket,
-            "credit_limit": cust.credit_limit if cust else None,
+            "credit_limit": inv.cust_credit_limit if cust else None,
         })
 
     summary = {
@@ -4397,6 +4512,8 @@ def build_report(
     if entitlement_key:
         entitlement_service.check_entitlement(db, org_id, entitlement_key)
 
+    if not date_from and not date_to and report_type in PERIOD_REPORTS:
+        date_from, date_to = default_period(db, org_id)
     df, dt = _range(date_from, date_to, db=db, org_id=org_id)
     params = filters.copy() if filters else {}
     # gst-summary validates per view (summary vs transaction) inside its builder.
