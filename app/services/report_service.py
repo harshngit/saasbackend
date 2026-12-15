@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
 from sqlalchemy import and_, func, or_, select
-from sqlalchemy.orm import Session, aliased, selectinload
+from sqlalchemy.orm import Session, aliased, joinedload, lazyload, selectinload
 
 from app.models import (
     Customer,
@@ -81,11 +81,11 @@ REPORT_TYPES = {
     "notes-to-balance-sheet",
 }
 
-# Reports over a period that, called with no date range at all, cover the current month
-# (1st of the month to today, in the firm's timezone), as the reports screen shows by
-# default: with no range they read every row the firm ever had, which on a year of data
-# used more memory than the container has. (The other period reports still read all time
-# when no range is given.)
+# Reports that, called with no date range at all, cover the current month (1st of the
+# month to today, in the firm's timezone): with no range they read every row the firm ever
+# had. Only these two: the frontend always sends dates for them. Every other report keeps
+# its meaning with no dates (all time, or balances as of today), which the Accountant
+# Dashboard and the Customer Outstanding page rely on.
 PERIOD_REPORTS = {
     "daily-transaction",
     "sales",
@@ -1208,7 +1208,7 @@ def _customer_outstanding(db: Session, org_id: str, df: datetime | None, dt: dat
 
 
 def _supplier_outstanding(db: Session, org_id: str, df: datetime | None, dt: datetime | None, params: dict) -> dict:
-    from app.services.accounts_payable_service import build_ap_item, query_open_payables
+    from app.services.accounts_payable_service import build_ap_item, query_open_payables_query
 
     page = int(params.get("page", 1))
     page_size = int(params.get("page_size", 25))
@@ -1230,14 +1230,22 @@ def _supplier_outstanding(db: Session, org_id: str, df: datetime | None, dt: dat
         _verify_tenant_entity(db, org_id, Supplier, supplier_id, "Supplier")
 
     now = datetime.now(timezone.utc)
-    invoices = query_open_payables(
-        db,
-        org_id,
-        supplier_id=supplier_id,
-        payment_status=payment_status,
-        verification_status=verification_status,
-        overdue_only=overdue_only,
-        search=search,
+    # The same open payables, in the same order, but only the invoice's own columns and its
+    # supplier: a full load also pulled every line, each line's purchase line and the
+    # purchase with its lines, none of which this report reads.
+    invoices = (
+        query_open_payables_query(
+            db,
+            org_id,
+            supplier_id=supplier_id,
+            payment_status=payment_status,
+            verification_status=verification_status,
+            overdue_only=overdue_only,
+            search=search,
+        )
+        .options(lazyload("*"), joinedload(SupplierInvoice.supplier).lazyload("*"))
+        .order_by(SupplierInvoice.supplier_invoice_date.asc(), SupplierInvoice.id.asc())
+        .all()
     )
 
     rows = []
@@ -1356,7 +1364,12 @@ def _payment_collection(db: Session, org_id: str, df: datetime | None, dt: datet
             )
         )
 
-    payments = q.order_by(CustomerPayment.received_on.desc(), CustomerPayment.id.desc()).all()
+    # Columns only: a full payment loaded its invoice (with that invoice's order and lines),
+    # collector, splits and allocations.
+    payments = q.with_entities(
+        CustomerPayment.id, CustomerPayment.receipt_number, CustomerPayment.reference, CustomerPayment.received_on,
+        CustomerPayment.customer_id, CustomerPayment.amount, CustomerPayment.payment_mode,
+    ).order_by(CustomerPayment.received_on.desc(), CustomerPayment.id.desc()).all()
 
     # Group by payment-method family, so "Google Pay" / "PhonePe" count as UPI and
     # "Credit Card" / "Debit Card" as card; the filter matches the same family.
@@ -1384,8 +1397,15 @@ def _payment_collection(db: Session, org_id: str, df: datetime | None, dt: datet
         "on_account": round(total_unallocated, 2),
     }
 
-    cust_names = {c.id: (c.business_name or c.name) for c in db.query(Customer).filter(Customer.organization_id == org_id).all()}
-    rows = [
+    paged_payments, pagination = _paginate(payments, page, page_size)
+    page_customer_ids = {p.customer_id for p in paged_payments if p.customer_id}
+    cust_names = {
+        c.id: (c.business_name or c.name)
+        for c in db.query(Customer.id, Customer.business_name, Customer.name).filter(
+            Customer.organization_id == org_id, Customer.id.in_(page_customer_ids)
+        )
+    } if page_customer_ids else {}
+    paged_rows = [
         {
             "payment_id": p.id,
             "reference": p.receipt_number or p.reference or p.id[:8],
@@ -1397,10 +1417,8 @@ def _payment_collection(db: Session, org_id: str, df: datetime | None, dt: datet
             "allocated_amount": round(getattr(p, "allocated_amount", 0.0) or 0.0, 2),
             "unallocated_amount": round(getattr(p, "unallocated_amount", 0.0) or 0.0, 2),
         }
-        for p in payments
+        for p in paged_payments
     ]
-
-    paged_rows, pagination = _paginate(rows, page, page_size)
 
     meta = {
         "currency": "INR",
@@ -1564,8 +1582,24 @@ def _cash_collection(db: Session, org_id: str, df: datetime | None, dt: datetime
     if customer_id:
         q = q.filter(CustomerPayment.customer_id == customer_id)
 
-    all_pays = q.order_by(CustomerPayment.received_on.desc(), CustomerPayment.id.desc()).all()
-    cust_names = {c.id: (c.business_name or c.name) for c in db.query(Customer).filter(Customer.organization_id == org_id).all()}
+    # Columns only, plus the split lines of split payments in one query.
+    from app.models.customer import PaymentSplit
+
+    all_pays = q.with_entities(
+        CustomerPayment.id, CustomerPayment.receipt_number, CustomerPayment.reference, CustomerPayment.received_on,
+        CustomerPayment.customer_id, CustomerPayment.amount, CustomerPayment.payment_mode,
+    ).order_by(CustomerPayment.received_on.desc(), CustomerPayment.id.desc()).all()
+    split_ids = [p.id for p in all_pays if p.payment_mode == "split"]
+    splits_by_payment: dict[str, list] = defaultdict(list)
+    for i in range(0, len(split_ids), 1000):
+        for sp in db.query(PaymentSplit.payment_id, PaymentSplit.payment_mode, PaymentSplit.amount).filter(
+            PaymentSplit.payment_id.in_(split_ids[i:i + 1000])
+        ):
+            splits_by_payment[sp.payment_id].append(sp)
+    cust_names = {
+        c.id: (c.business_name or c.name)
+        for c in db.query(Customer.id, Customer.business_name, Customer.name).filter(Customer.organization_id == org_id)
+    }
 
     rows = []
     customers_set = set()
@@ -1583,8 +1617,8 @@ def _cash_collection(db: Session, org_id: str, df: datetime | None, dt: datetime
             })
             if p.customer_id:
                 customers_set.add(p.customer_id)
-        elif p.payment_mode == "split" and getattr(p, "splits", None):
-            for s in p.splits:
+        elif p.payment_mode == "split" and splits_by_payment.get(p.id):
+            for s in splits_by_payment[p.id]:
                 if s.payment_mode == "cash" and s.amount > 0:
                     rows.append({
                         "payment_id": p.id,
@@ -1791,6 +1825,27 @@ def _gst_summary(db: Session, org_id: str, df: datetime | None, dt: datetime | N
     return _gst_aggregate(db, org_id, df, dt, params)
 
 
+def _gst_invoices(q, batch: int = 500):  # noqa: ANN001, ANN202
+    """Sales invoices for the GST views with only what the CGST / SGST / IGST split reads
+    (lines and customer), loaded 500 at a time so a year of invoices is never in memory at
+    once (the session keeps only weak references to them). Full invoices also pulled each
+    one's order, the order's lines and their products."""
+    ids = [i for (i,) in q.with_entities(Invoice.id).order_by(Invoice.invoice_date.asc(), Invoice.id.asc())]
+    for k in range(0, len(ids), batch):
+        chunk = ids[k:k + batch]
+        by_id = {
+            inv.id: inv
+            for inv in q.session.query(Invoice).options(
+                lazyload("*"),
+                selectinload(Invoice.items).lazyload("*"),
+                joinedload(Invoice.customer).lazyload("*"),
+            ).filter(Invoice.id.in_(chunk))
+        }
+        for i in chunk:
+            yield by_id[i]
+        del by_id
+
+
 def _gst_transactions(db: Session, org_id: str, df: datetime | None, dt: datetime | None, params: dict) -> dict:
     page = int(params.get("page", 1))
     page_size = int(params.get("page_size", 25))
@@ -1872,7 +1927,7 @@ def _gst_transactions(db: Session, org_id: str, df: datetime | None, dt: datetim
             q = q.filter(Invoice.status.in_(_statuses_for("sales_invoice")))
         if customer_id:
             q = q.filter(Invoice.customer_id == customer_id)
-        for inv in _between(q, Invoice.invoice_date, df, dt).all():
+        for inv in _gst_invoices(_between(q, Invoice.invoice_date, df, dt)):
             cust = inv.customer
             rows.append({
                 "document_type": "sales_invoice",
@@ -2094,7 +2149,12 @@ def _gst_aggregate(db: Session, org_id: str, df: datetime | None, dt: datetime |
         ~Invoice.status.in_(("void", "cancelled")),
     )
     inv_q = _between(inv_q, Invoice.invoice_date, df, dt)
-    invoices = inv_q.all()
+    # Per invoice only (tax, CGST/SGST/IGST parts, taxable value), read in batches.
+    org = db.get(Organization, org_id)
+    invoices = [
+        SimpleNamespace(tax=i.tax, parts=_invoice_gst_parts(i), taxable=_invoice_taxable(i))
+        for i in _gst_invoices(inv_q)
+    ]
 
     # Sales Returns adjustments
     sr_q = db.query(SalesReturn).filter(
@@ -2144,15 +2204,13 @@ def _gst_aggregate(db: Session, org_id: str, df: datetime | None, dt: datetime |
 
     # CGST / SGST / IGST per row: sales invoices exactly as the invoice API; returns and
     # supplier invoices split by the seller's and the party's state (_document_gst_parts).
-    org = db.get(Organization, org_id)
-
     def _sr_tax(r) -> float:  # noqa: ANN001
         return round(sum((item.tax_rate or 0.0) / 100.0 * (item.line_total or 0.0) for item in r.items), 2)
 
     def _pr_tax(r) -> float:  # noqa: ANN001
         return round(sum(item.tax_amount or 0.0 for item in r.items), 2)
 
-    output_parts = _sum_gst_parts([(_invoice_gst_parts(i), i.tax) for i in invoices])
+    output_parts = _sum_gst_parts([(i.parts, i.tax) for i in invoices])
     sales_return_parts = _sum_gst_parts(
         [(_document_gst_parts(org, r.customer, _sr_tax(r)), _sr_tax(r)) for r in sales_returns], sign=-1.0)
     input_parts = _sum_gst_parts(
@@ -2180,7 +2238,7 @@ def _gst_aggregate(db: Session, org_id: str, df: datetime | None, dt: datetime |
         {
             "type": "Output GST (Sales Invoices)",
             **output_parts,
-            "taxable_value": round(sum(_invoice_taxable(i) for i in invoices), 2),
+            "taxable_value": round(sum(i.taxable for i in invoices), 2),
             "tax_amount": round(gross_output_gst, 2),
             "description": f"Tax on {len(invoices)} issued tax sales invoices",
         },
@@ -2202,7 +2260,7 @@ def _gst_aggregate(db: Session, org_id: str, df: datetime | None, dt: datetime |
             "type": "Net GST Liability",
             **net_parts,
             "taxable_value": round(
-                (sum(_invoice_taxable(i) for i in invoices) - sales_return_taxable)
+                (sum(i.taxable for i in invoices) - sales_return_taxable)
                 - (sum(i.subtotal for i in sup_invoices) - purchase_return_taxable),
                 2,
             ),
@@ -2434,6 +2492,66 @@ def _purchase_return(db: Session, org_id: str, df: datetime | None, dt: datetime
     }
 
 
+def _invoice_cost_lines(db: Session, inv_q, by_date: bool, old_order: bool = False) -> list:  # noqa: ANN001
+    """Each line of the invoices in `inv_q` with its sale-time cost snapshot, as plain rows,
+    instead of full invoices plus a lookup per line.
+
+    Lines come in the order the full-invoice reads gave them, so tie orders in the reports
+    do not change: invoices by date (by_date) or as the database returns them, and each
+    invoice's lines as one plain query per 500 invoices returns them (as the invoice's
+    `items` loader read them).
+
+    old_order: invoices in exactly the order the full-invoice query (no ORDER BY) returned
+    them, which on Postgres follows that query's joins. The same query is streamed and only
+    each row's invoice id kept, so ties (products with equal COGS) stay in the old order."""
+    idq = inv_q.with_entities(Invoice.id, Invoice.invoice_number, Invoice.invoice_date)
+    if by_date:
+        idq = idq.order_by(Invoice.invoice_date.asc(), Invoice.id.asc())
+    invoices = idq.all()
+    if old_order:
+        by_id = {i.id: i for i in invoices}
+        stream = db.connection().execute(inv_q.statement.execution_options(stream_results=True, yield_per=1000))
+        invoices = [by_id[row[0]] for row in stream]
+    out = []
+    for k in range(0, len(invoices), 500):
+        chunk = invoices[k:k + 500]
+        items_by_invoice: dict[str, list] = defaultdict(list)
+        for it in db.query(
+            InvoiceItem.id, InvoiceItem.invoice_id, InvoiceItem.product_id, InvoiceItem.product_name,
+            InvoiceItem.quantity, InvoiceItem.order_item_id,
+        ).filter(InvoiceItem.invoice_id.in_([i.id for i in chunk])):
+            items_by_invoice[it.invoice_id].append(it)
+        lines = [it for i in chunk for it in items_by_invoice[i.id]]
+        product_ids = {it.product_id for it in lines if it.product_id}
+        products = {
+            p.id: p for p in db.query(Product.id, Product.name, Product.sku).filter(Product.id.in_(product_ids))
+        } if product_ids else {}
+        order_item_ids = {it.order_item_id for it in lines if it.order_item_id}
+        costs = dict(
+            db.query(SalesOrderItem.id, SalesOrderItem.cost_price).filter(SalesOrderItem.id.in_(order_item_ids))
+        ) if order_item_ids else {}
+        for inv in chunk:
+            for it in items_by_invoice[inv.id]:
+                prod = products.get(it.product_id) if it.product_id else None
+                out.append(SimpleNamespace(
+                    invoice_id=inv.id, invoice_number=inv.invoice_number, invoice_date=inv.invoice_date,
+                    item_id=it.id, product_id=it.product_id, product_name=it.product_name, quantity=it.quantity,
+                    order_item_id=it.order_item_id,
+                    prod_pk=prod.id if prod else None, prod_name=prod.name if prod else None,
+                    prod_sku=prod.sku if prod else None,
+                    so_item_pk=it.order_item_id if it.order_item_id in costs else None,
+                    cost_price=costs.get(it.order_item_id),
+                ))
+    return out
+
+
+def _line_cost(line) -> float | None:  # noqa: ANN001
+    """The line's cost price snapshot when it has a usable one (as the reports read it)."""
+    if line.order_item_id and line.so_item_pk is not None and line.cost_price is not None and line.cost_price > 0:
+        return line.cost_price
+    return None
+
+
 def _profit_loss(db: Session, org_id: str, df: datetime | None, dt: datetime | None, params: dict) -> dict:
     page = int(params.get("page", 1))
     page_size = int(params.get("page_size", 25))
@@ -2445,8 +2563,7 @@ def _profit_loss(db: Session, org_id: str, df: datetime | None, dt: datetime | N
         ~Invoice.status.in_(("void", "cancelled")),
     )
     inv_q = _between(inv_q, Invoice.invoice_date, df, dt)
-    invoices = inv_q.all()
-    gross_sales = round(sum(i.total for i in invoices), 2)
+    gross_sales = round(sum(t for (t,) in inv_q.with_entities(Invoice.total)), 2)
 
     # 2. Sales Returns
     sr_q = db.query(SalesReturn).filter(
@@ -2462,17 +2579,15 @@ def _profit_loss(db: Session, org_id: str, df: datetime | None, dt: datetime | N
     # 3. Cost of Goods Sold (COGS) strictly from sale-time cost snapshots
     cogs = 0.0
     missing_cogs_lines = 0
-    for i in invoices:
-        for item in i.items:
-            qty = float(item.quantity or 0)
-            cost = 0.0
-            if item.order_item_id:
-                so_item = db.get(SalesOrderItem, item.order_item_id)
-                if so_item and so_item.cost_price is not None and so_item.cost_price > 0:
-                    cost = round(so_item.cost_price * qty, 2)
-            if cost == 0.0 and qty > 0:
-                missing_cogs_lines += 1
-            cogs += cost
+    for item in _invoice_cost_lines(db, inv_q, by_date=False):
+        qty = float(item.quantity or 0)
+        cost = 0.0
+        cost_price = _line_cost(item)
+        if cost_price is not None:
+            cost = round(cost_price * qty, 2)
+        if cost == 0.0 and qty > 0:
+            missing_cogs_lines += 1
+        cogs += cost
     cogs = round(cogs, 2)
 
     gross_profit = round(net_sales - cogs, 2)
@@ -3188,7 +3303,19 @@ def _cash_flow_sheet(db: Session, org_id: str, df: datetime | None, dt: datetime
         CustomerPayment.organization_id == org_id,
     )
     pay_in_q = _between(pay_in_q, CustomerPayment.received_on, df, dt)
-    customer_payments = pay_in_q.all()
+    # Columns only (see _daily_transaction).
+    pay_cust = aliased(Customer)
+    customer_payments = (
+        pay_in_q.outerjoin(pay_cust, pay_cust.id == CustomerPayment.customer_id)
+        .with_entities(
+            CustomerPayment.id, CustomerPayment.customer_id, CustomerPayment.received_on, CustomerPayment.reference,
+            CustomerPayment.receipt_number, CustomerPayment.amount, CustomerPayment.payment_mode,
+            pay_cust.id.label("cust_pk"), pay_cust.business_name.label("cust_business_name"),
+            pay_cust.name.label("cust_name"),
+        )
+        .order_by(CustomerPayment.received_on.desc(), CustomerPayment.id.desc())
+        .all()
+    )
 
     # 2. Supplier Payments (Cash Outflow, excluding void)
     pay_out_q = db.query(SupplierPayment).filter(
@@ -3215,8 +3342,9 @@ def _cash_flow_sheet(db: Session, org_id: str, df: datetime | None, dt: datetime
     all_rows = []
 
     for cp in customer_payments:
-        cust = db.get(Customer, cp.customer_id) if cp.customer_id else None
-        party_name = (cust.business_name or cust.name) if cust else "Unknown Customer"
+        party_name = (
+            (cp.cust_business_name or cp.cust_name) if (cp.customer_id and cp.cust_pk is not None) else "Unknown Customer"
+        )
         d_val = cp.received_on
         d_str = d_val.date().isoformat() if hasattr(d_val, "date") else str(d_val)[:10]
         all_rows.append({
@@ -3378,7 +3506,18 @@ def _statement_of_pl(db: Session, org_id: str, df: datetime | None, dt: datetime
         ~Invoice.status.in_(("void", "cancelled")),
     )
     inv_q = _between(inv_q, Invoice.invoice_date, df, dt)
-    invoices = inv_q.order_by(Invoice.invoice_date.asc(), Invoice.id.asc()).all()
+    # Columns only (with the customer's name), not full invoices with orders and lines.
+    st_cust = aliased(Customer)
+    invoices = (
+        inv_q.outerjoin(st_cust, st_cust.id == Invoice.customer_id)
+        .with_entities(
+            Invoice.id, Invoice.invoice_number, Invoice.invoice_date, Invoice.total, Invoice.status,
+            Invoice.walk_in_name, st_cust.id.label("cust_pk"), st_cust.business_name.label("cust_business_name"),
+            st_cust.name.label("cust_name"),
+        )
+        .order_by(Invoice.invoice_date.asc(), Invoice.id.asc())
+        .all()
+    )
     gross_sales = round(sum(i.total for i in invoices), 2)
 
     # 2. Sales Returns
@@ -3396,22 +3535,19 @@ def _statement_of_pl(db: Session, org_id: str, df: datetime | None, dt: datetime
     cogs = 0.0
     missing_cogs_lines = 0
     cogs_items = []
-    for i in invoices:
-        for item in i.items:
-            qty = float(item.quantity or 0)
-            cost = 0.0
-            has_snapshot = False
-            cost_price = None
-            if item.order_item_id:
-                so_item = db.get(SalesOrderItem, item.order_item_id)
-                if so_item and so_item.cost_price is not None and so_item.cost_price > 0:
-                    cost_price = float(so_item.cost_price)
-                    cost = round(cost_price * qty, 2)
-                    has_snapshot = True
-            if cost == 0.0 and qty > 0:
-                missing_cogs_lines += 1
-            cogs += cost
-            cogs_items.append((i, item, qty, cost_price, cost, has_snapshot))
+    for item in _invoice_cost_lines(db, inv_q, by_date=True):
+        qty = float(item.quantity or 0)
+        cost = 0.0
+        has_snapshot = False
+        cost_price = _line_cost(item)
+        if cost_price is not None:
+            cost_price = float(cost_price)
+            cost = round(cost_price * qty, 2)
+            has_snapshot = True
+        if cost == 0.0 and qty > 0:
+            missing_cogs_lines += 1
+        cogs += cost
+        cogs_items.append((item, item, qty, cost_price, cost, has_snapshot))
     cogs = round(cogs, 2)
 
     gross_profit = round(net_sales - cogs, 2)
@@ -3434,7 +3570,7 @@ def _statement_of_pl(db: Session, org_id: str, df: datetime | None, dt: datetime
 
     # Section 1: Revenue
     for i in invoices:
-        cust = (i.customer.business_name or i.customer.name) if i.customer else (i.walk_in_name or "Walk-in")
+        cust = (i.cust_business_name or i.cust_name) if i.cust_pk is not None else (i.walk_in_name or "Walk-in")
         all_rows.append({
             "section": "revenue",
             "section_label": "Revenue from Operations",
@@ -3470,8 +3606,9 @@ def _statement_of_pl(db: Session, org_id: str, df: datetime | None, dt: datetime
 
     # Section 3: COGS
     for i, item, qty, cost_price, line_cogs, has_snapshot in cogs_items:
-        p_name = item.product_name or (item.product.name if item.product else "Unknown Product")
-        sku = item.product.sku if (item.product and item.product.sku) else None
+        has_product = item.prod_pk is not None
+        p_name = item.product_name or (item.prod_name if has_product else "Unknown Product")
+        sku = item.prod_sku if (has_product and item.prod_sku) else None
         p_label = f"{p_name} ({sku})" if sku else p_name
         desc = f"{p_name} - Qty: {qty:.0f}" + (f" @ {cost_price:.2f}" if has_snapshot else " (No cost snapshot)")
         all_rows.append({
@@ -3479,9 +3616,9 @@ def _statement_of_pl(db: Session, org_id: str, df: datetime | None, dt: datetime
             "section_label": "Cost of Goods Sold (COGS)",
             "date": i.invoice_date.date().isoformat() if hasattr(i.invoice_date, "date") else str(i.invoice_date)[:10],
             "reference": i.invoice_number,
-            "source_id": item.id,
-            "item_id": item.id,
-            "invoice_id": i.id,
+            "source_id": item.item_id,
+            "item_id": item.item_id,
+            "invoice_id": i.invoice_id,
             "party": p_label,
             "description": desc,
             "amount": line_cogs,
@@ -3608,12 +3745,21 @@ def _notes_to_pl(db: Session, org_id: str, df: datetime | None, dt: datetime | N
             ~Invoice.status.in_(("void", "cancelled")),
         )
         inv_q = _between(inv_q, Invoice.invoice_date, df, dt)
-        invoices = inv_q.order_by(Invoice.invoice_date.asc(), Invoice.id.asc()).all()
+        nc = aliased(Customer)
+        invoices = (
+            inv_q.outerjoin(nc, nc.id == Invoice.customer_id)
+            .with_entities(
+                Invoice.customer_id, Invoice.walk_in_name, Invoice.subtotal, Invoice.tax, Invoice.total,
+                nc.id.label("cust_pk"), nc.business_name.label("cust_business_name"), nc.name.label("cust_name"),
+            )
+            .order_by(Invoice.invoice_date.asc(), Invoice.id.asc())
+            .all()
+        )
         gross_sales = round(sum(i.total for i in invoices), 2)
 
         cust_map: dict[str, dict[str, Any]] = defaultdict(lambda: {"count": 0, "subtotal": 0.0, "tax": 0.0, "total": 0.0, "customer_id": None})
         for i in invoices:
-            c_name = (i.customer.business_name or i.customer.name) if i.customer else (i.walk_in_name or "Walk-in")
+            c_name = (i.cust_business_name or i.cust_name) if i.cust_pk is not None else (i.walk_in_name or "Walk-in")
             c_id = i.customer_id
             m = cust_map[c_name]
             m["count"] += 1
@@ -3729,37 +3875,35 @@ def _notes_to_pl(db: Session, org_id: str, df: datetime | None, dt: datetime | N
             ~Invoice.status.in_(("void", "cancelled")),
         )
         inv_q = _between(inv_q, Invoice.invoice_date, df, dt)
-        invoices = inv_q.all()
 
         prod_map: dict[str, dict[str, Any]] = defaultdict(lambda: {"qty": 0.0, "cogs": 0.0, "snapshots": 0, "missing": 0, "sku": None, "product_id": None})
         total_cogs = 0.0
         missing_cogs_lines = 0
 
-        for i in invoices:
-            for item in i.items:
-                qty = float(item.quantity or 0)
-                cost = 0.0
-                has_snapshot = False
-                if item.order_item_id:
-                    so_item = db.get(SalesOrderItem, item.order_item_id)
-                    if so_item and so_item.cost_price is not None and so_item.cost_price > 0:
-                        cost = round(float(so_item.cost_price) * qty, 2)
-                        has_snapshot = True
-                if cost == 0.0 and qty > 0:
-                    missing_cogs_lines += 1
+        for item in _invoice_cost_lines(db, inv_q, by_date=False, old_order=True):
+            qty = float(item.quantity or 0)
+            cost = 0.0
+            has_snapshot = False
+            cost_price = _line_cost(item)
+            if cost_price is not None:
+                cost = round(float(cost_price) * qty, 2)
+                has_snapshot = True
+            if cost == 0.0 and qty > 0:
+                missing_cogs_lines += 1
 
-                total_cogs += cost
-                p_name = item.product_name or (item.product.name if item.product else "Unknown Product")
-                m = prod_map[p_name]
-                m["qty"] += qty
-                m["cogs"] = round(m["cogs"] + cost, 2)
-                if has_snapshot:
-                    m["snapshots"] += 1
-                elif qty > 0:
-                    m["missing"] += 1
-                if item.product:
-                    m["sku"] = item.product.sku
-                    m["product_id"] = item.product_id
+            total_cogs += cost
+            has_product = item.prod_pk is not None
+            p_name = item.product_name or (item.prod_name if has_product else "Unknown Product")
+            m = prod_map[p_name]
+            m["qty"] += qty
+            m["cogs"] = round(m["cogs"] + cost, 2)
+            if has_snapshot:
+                m["snapshots"] += 1
+            elif qty > 0:
+                m["missing"] += 1
+            if has_product:
+                m["sku"] = item.prod_sku
+                m["product_id"] = item.product_id
 
         total_cogs = round(total_cogs, 2)
 
