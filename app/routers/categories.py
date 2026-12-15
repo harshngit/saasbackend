@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
 
 from app.core.database import get_db
 from app.core.deps import FILTER_OPTION_READERS, require_any_permission, require_entitlement, require_permission, require_unlocked_org
@@ -184,7 +184,9 @@ def list_categories(
 ) -> list[Category]:
     org_id = _org_id(user)
     # Category.parent is joined eagerly, so parent_name costs no extra query per row.
-    query = db.query(Category).filter(Category.organization_id == org_id)
+    # image is deferred on the model (it is never needed through a product); the list
+    # returns it, so it is read here in the same query, not one query per row.
+    query = db.query(Category).options(undefer(Category.image)).filter(Category.organization_id == org_id)
     if parent_id:
         query = query.filter(Category.parent_id == parent_id)
     if top_level is True:

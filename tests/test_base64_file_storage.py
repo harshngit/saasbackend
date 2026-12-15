@@ -258,10 +258,10 @@ def test_one_model_failure_does_not_abort_later_models(monkeypatch):
 
     original_convert_model = fms._convert_model
 
-    def _boom(db, model_name, model, single_columns, list_columns):
+    def _boom(db, model_name, model, single_columns, list_columns, **kwargs):
         if model_name == "Customer":
             raise RuntimeError("simulated Customer conversion failure")
-        return original_convert_model(db, model_name, model, single_columns, list_columns)
+        return original_convert_model(db, model_name, model, single_columns, list_columns, **kwargs)
 
     monkeypatch.setattr(fms, "_convert_model", _boom)
 

@@ -46,7 +46,10 @@ class Category(Base):
         String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
     )
     name: Mapped[str] = mapped_column(String(150), nullable=False)
-    image: Mapped[str | None] = mapped_column(Text, nullable=True)        # data: URL or external URL
+    # data: URL or external URL. Deferred: a product, order / invoice / delivery line or
+    # report reaches categories through joined loads and needs only the name; an old inline
+    # (base64) image can be megabytes. Read only when `image` itself is used (CategoryOut).
+    image: Mapped[str | None] = mapped_column(Text, nullable=True, deferred=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 

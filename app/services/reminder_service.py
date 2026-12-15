@@ -16,7 +16,7 @@ import logging
 import threading
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, lazyload
 
 from app.core import notification_types as nt
 from app.core.config import settings
@@ -50,6 +50,11 @@ def run_follow_up_reminders(db: Session, now: datetime | None = None) -> dict[st
 
     candidates = (
         db.query(FollowUp)
+        # Only what the reminder reads: the follow-up, its customer's and lead's own columns.
+        # The models' other eager relationships (assignee, visit, a customer's collections...)
+        # would otherwise come with every candidate on every sweep.
+        .options(lazyload("*"), joinedload(FollowUp.customer).lazyload("*"),
+                 joinedload(FollowUp.lead).lazyload("*"))
         .filter(FollowUp.status == "pending", FollowUp.due_date <= now + lead, FollowUp.due_date >= oldest)
         .order_by(FollowUp.due_date, FollowUp.id)
         .all()

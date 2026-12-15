@@ -204,15 +204,15 @@ def test_follow_up_reminder_settings_are_read_from_the_environment(monkeypatch):
     defaults = Settings(_env_file=None)
     assert (defaults.follow_up_reminders_enabled, defaults.follow_up_reminder_interval_seconds,
             defaults.follow_up_due_lead_minutes, defaults.follow_up_overdue_after_minutes,
-            defaults.follow_up_overdue_lookback_days) == (True, 300, 30, 60, 7)
-    for name, value in {"FOLLOW_UP_REMINDERS_ENABLED": "false", "FOLLOW_UP_REMINDER_INTERVAL_SECONDS": "900",
+            defaults.follow_up_overdue_lookback_days) == (True, 900, 30, 60, 7)
+    for name, value in {"FOLLOW_UP_REMINDERS_ENABLED": "false", "FOLLOW_UP_REMINDER_INTERVAL_SECONDS": "600",
                         "FOLLOW_UP_DUE_LEAD_MINUTES": "15", "FOLLOW_UP_OVERDUE_AFTER_MINUTES": "120",
                         "FOLLOW_UP_OVERDUE_LOOKBACK_DAYS": "3"}.items():
         monkeypatch.setenv(name, value)
     loaded = Settings(_env_file=None)
     assert (loaded.follow_up_reminders_enabled, loaded.follow_up_reminder_interval_seconds,
             loaded.follow_up_due_lead_minutes, loaded.follow_up_overdue_after_minutes,
-            loaded.follow_up_overdue_lookback_days) == (False, 900, 15, 120, 3)
+            loaded.follow_up_overdue_lookback_days) == (False, 600, 15, 120, 3)
 
 
 def test_background_sweep_respects_enabled_flag_and_interval(monkeypatch):
