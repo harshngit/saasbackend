@@ -295,13 +295,6 @@ def _approved_expenses(db: Session, eff_org: str, df: datetime, dt: datetime) ->
     )
 
 
-def _due_days(customer: Customer | None) -> int:
-    """The customer's own credit period when it reads like `net_30`, else the default."""
-    terms = (customer.payment_terms if customer is not None else None) or ""
-    digits = "".join(c for c in terms if c.isdigit())
-    return int(digits) if digits else DEFAULT_DUE_DAYS
-
-
 def _receivables_payables(
     db: Session, org_id: str, customer_ids: tuple[str, ...], supplier_ids: tuple[str, ...],
     warehouse_ids: tuple[str, ...] = (), company_id: str | None = None,
@@ -312,7 +305,7 @@ def _receivables_payables(
     customers = db.query(Customer).filter(Customer.organization_id == eff_org)
     if customer_ids:
         customers = customers.filter(Customer.id.in_(customer_ids))
-    customers = customers.with_entities(Customer.id, Customer.outstanding_balance, Customer.payment_terms).all()
+    customers = customers.with_entities(Customer.id, Customer.outstanding_balance).all()
     receivables = round(sum(max(c.outstanding_balance or 0, 0) for c in customers), 2)
 
     suppliers = db.query(Supplier).filter(Supplier.organization_id == eff_org)
@@ -325,11 +318,14 @@ def _receivables_payables(
     ), 2)
 
     now = datetime.now(timezone.utc)
-    by_id = {c.id: c for c in customers}
+    # Overdue receivables use the Customer Outstanding report's rule (report_service
+    # customer_outstanding), so the two figures agree: open invoices, not void or cancelled;
+    # overdue once today is past the due date, or the invoice date when there is none.
     invoices = db.query(Invoice).filter(
         Invoice.organization_id == eff_org,
         Invoice.is_credit_note.is_(False),
-        Invoice.status != "paid",
+        ~Invoice.status.in_(("void", "cancelled")),
+        Invoice.total > Invoice.amount_paid,
     )
     if customer_ids:
         invoices = invoices.filter(Invoice.customer_id.in_(customer_ids))
@@ -338,18 +334,23 @@ def _receivables_payables(
     from app.services import credit_display_service
 
     open_invoices = invoices.with_entities(
-        Invoice.id, Invoice.invoice_date, Invoice.customer_id, Invoice.total, Invoice.amount_paid
+        Invoice.id, Invoice.invoice_date, Invoice.due_date, Invoice.customer_id, Invoice.total, Invoice.amount_paid
     ).all()
     credit = credit_display_service.views(db, eff_org, {inv.customer_id for inv in open_invoices})
     overdue_receivables = 0.0
     for inv in open_invoices:
-        issued = inv.invoice_date
-        if issued.tzinfo is None:
-            issued = issued.replace(tzinfo=timezone.utc)
-        if (now - issued).days > _due_days(by_id.get(inv.customer_id)):
-            view = credit.get(inv.customer_id)
-            shown = view.due_for_invoice(inv) if view is not None else None
-            overdue_receivables += max((inv.total or 0) - (inv.amount_paid or 0), 0) if shown is None else shown
+        view = credit.get(inv.customer_id)
+        shown = view.due_for_invoice(inv) if view is not None else None
+        outstanding = round(max((inv.total or 0) - (inv.amount_paid or 0), 0.0), 2) if shown is None else shown
+        if outstanding <= 0:
+            continue
+        ref = inv.due_date or inv.invoice_date
+        if ref is None:
+            continue
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+        if now.date() > ref.date():
+            overdue_receivables = round(overdue_receivables + outstanding, 2)
 
     purchases = db.query(PurchaseInvoice).filter(
         PurchaseInvoice.organization_id == eff_org,
