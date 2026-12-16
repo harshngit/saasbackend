@@ -601,9 +601,10 @@ def save_bytes(
     filename: str,
     content_type: str,
     request: Request | None = None,
+    uploaded_by_user_id: str | None = None,
 ) -> str:
     """Store raw bytes (used when converting old inline data: URLs)."""
-    stored = _persist(db, org_id, filename, content, content_type)
+    stored = _persist(db, org_id, filename, content, content_type, uploaded_by_user_id=uploaded_by_user_id)
     return public_url(request, stored.id)
 
 

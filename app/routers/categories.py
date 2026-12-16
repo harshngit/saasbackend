@@ -1,9 +1,12 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, undefer
 
 from app.core.database import get_db
+from app.core.files import decode_data_url, delete_replaced_file, save_bytes
 from app.core.deps import FILTER_OPTION_READERS, require_any_permission, require_entitlement, require_permission, require_unlocked_org
 from app.schemas.options import IdNameOption
 from app.models import Brand, Category, SubcategoryVariant, User
@@ -24,6 +27,8 @@ from app.schemas.subcategory_variant import (
     SubcategoryVariantOut,
     SubcategoryVariantUpdate,
 )
+
+_log = logging.getLogger("crm.categories")
 
 router = APIRouter(
     prefix="/categories",
@@ -116,6 +121,32 @@ def _is_name_index_violation(exc: IntegrityError) -> bool:
     return TOP_LEVEL_NAME_INDEX in message or SUBCATEGORY_NAME_INDEX in message
 
 
+def _store_inline_image(db: Session, org_id: str, user_id: str, value: str | None) -> str | None:
+    """A base64 `data:image/...` value is saved as a stored file and replaced by its
+    /files/{id} link, so GET /categories stays small. The file goes to R2 when R2 is
+    configured, otherwise into the stored_files table (app.core.files._persist).
+
+    Never fails the category save: a value that is not a base64 image, or one that cannot
+    be stored (R2 error, storage quota, bad data), is kept exactly as it was sent, and the
+    reason is logged. Such a value can still be converted later with
+    `python -m app.scripts.convert_inline_uploads --only Category`."""
+    if not isinstance(value, str) or not value.lstrip().lower().startswith("data:image/"):
+        return value
+    decoded = decode_data_url(value.strip())
+    if decoded is None:
+        _log.warning("Category image kept inline: not a readable data URL (org=%s)", org_id)
+        return value
+    content, content_type = decoded
+    ext = content_type.split("/", 1)[1].split("+", 1)[0] or "img"
+    try:
+        with db.begin_nested():  # a failure rolls back only this file, never the category
+            return save_bytes(db, org_id, content, f"category-image.{ext}", content_type,
+                              uploaded_by_user_id=user_id)
+    except Exception as exc:  # noqa: BLE001 -- by design: the save must still succeed
+        _log.warning("Category image kept inline: could not store it (org=%s): %s", org_id, exc)
+        return value
+
+
 def _commit_category(db: Session, cat: Category) -> None:
     """Commit. Two requests saving the same name at once both pass the pre-check; the
     unique index stops the second, which then gets the same 409 the pre-check gives."""
@@ -139,7 +170,9 @@ def create_category(
     org_id = _org_id(user)
     _validate_parent(db, org_id, payload.parent_id)
     _reject_duplicate_name(db, org_id, payload.parent_id, payload.name)
-    cat = Category(organization_id=org_id, **payload.model_dump())
+    data = payload.model_dump()
+    data["image"] = _store_inline_image(db, org_id, user.id, data.get("image"))
+    cat = Category(organization_id=org_id, **data)
     db.add(cat)
     _commit_category(db, cat)
     db.refresh(cat)
@@ -247,9 +280,15 @@ def update_category(
         new_name = data.get("name", cat.name)
         new_parent = data.get("parent_id", cat.parent_id)
         _reject_duplicate_name(db, org_id, new_parent, new_name, exclude_id=cat.id)
+    old_image = cat.image if "image" in data else None
+    if "image" in data:
+        data["image"] = _store_inline_image(db, org_id, user.id, data["image"])
     for field, value in data.items():
         setattr(cat, field, value)
     _commit_category(db, cat)
+    if old_image and old_image != cat.image:
+        # The replaced image file, only if it is this firm's and nothing else uses it.
+        delete_replaced_file(db, old_image, org_id)
     db.refresh(cat)
     return cat
 
