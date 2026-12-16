@@ -595,8 +595,10 @@ a sale is an order past approval, purchases and expenses count only approved one
 gross profit is sales − purchases and net is gross − expenses (there is no cost
 price on a product yet, so no COGS-based margin). `receivables_payables` and
 `stock_watch` are a position as of now, so the date range does not apply to them;
-"overdue" uses the customer's `payment_terms` (`net_30` → 30 days) where set, else
-30 days. `branch_id` is validated against the firm's branches but no transaction
+overdue receivables use the Customer Outstanding report's rule (past the invoice's
+due date, or its invoice date when it has none; void and cancelled invoices never
+count), and overdue payables are purchase bills unpaid 30 days after their date.
+`branch_id` is validated against the firm's branches but no transaction
 carries a branch yet, so it does not narrow the figures.
 
 ## Company Settings dashboard
