@@ -1,11 +1,9 @@
 """excel_batch2_columns: new optional columns from the field Excel (Batch 2)
 
-NOT LIVE YET. This file sits in alembic/pending/, which Alembic does not scan, so the boot
-`alembic upgrade head` will not run it. To release it, after the database backup: move it to
-alembic/versions/ and set down_revision to the current head (`alembic heads`; c3d4e5f6a7b8
-when this was written); chain it after any other pending file released at the same time.
-Then ship the model/schema code that reads and writes these columns in the SAME deploy
-(the models must not declare them before the columns exist).
+Chain at launch: e7f1a2b3c4d5 -> w1a2b3c4d5e6 -> c3d4e5f6a7b8 -> b2c3d4e5f6a7 (head). Safe to
+run twice: each column is added only when missing (and dropped only when present). Waits at
+most 5 s for a table lock instead of queueing behind traffic. No model declares these columns
+yet; the code that reads and writes them ships later, after the columns exist.
 
 Adds (all NULLABLE, no default, no backfill -> metadata-only in Postgres, no table rewrite):
   leads.expected_budget           NUMERIC(14, 2)
@@ -43,13 +41,21 @@ _COLUMNS = [
 ]
 
 
+def _existing(table: str) -> set[str]:
+    return {c["name"] for c in sa.inspect(op.get_bind()).get_columns(table)}
+
+
 def upgrade() -> None:
     if op.get_bind().dialect.name == "postgresql":
         op.execute("SET LOCAL lock_timeout = '5s'")  # fail fast instead of queueing behind traffic
     for table, column in _COLUMNS:
-        op.add_column(table, column)
+        if column.name not in _existing(table):
+            op.add_column(table, column)
 
 
 def downgrade() -> None:
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute("SET LOCAL lock_timeout = '5s'")
     for table, column in reversed(_COLUMNS):
-        op.drop_column(table, column.name)
+        if column.name in _existing(table):
+            op.drop_column(table, column.name)
