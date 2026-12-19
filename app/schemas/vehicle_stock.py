@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date as date_type, datetime
 from pydantic import (
     AliasChoices,
     BaseModel,
@@ -83,6 +83,9 @@ class VehicleLoadingOut(BaseModel):
     warehouse_id: str | None = None
     date: datetime
     status: str
+    load_status: str = "confirmed"
+    session_date: date_type | None = None
+    carried_over: bool = False
     items: list[VehicleLoadingItemOut]
     created_at: datetime
     updated_at: datetime
@@ -114,6 +117,9 @@ class VehicleLoadSummaryOut(BaseModel):
     available_units: int
     item_count: int
     status: str
+    load_status: str = "confirmed"
+    session_date: date_type | None = None
+    carried_over: bool = False
     updated_at: datetime
 
 
@@ -162,6 +168,8 @@ class DeliveryLoadOut(BaseModel):
     loading_id: str
     delivery_id: str
     status: str = Field(description="The delivery's status after loading")
+    load_status: str | None = Field(
+        default=None, description="The vehicle run's load status after loading: draft | pending | confirmed")
     items: list[LoadedLineOut]
 
 

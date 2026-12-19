@@ -33,6 +33,15 @@ class VehicleLoading(Base):
     )
     date: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="active", nullable=False, index=True)
+    # Whether the partner has confirmed what is on the vehicle -- separate from `status`
+    # (active / closed). draft: first load not confirmed yet. pending: stock added or
+    # edited after a confirm. confirmed: the partner confirmed the load. End of day is
+    # refused until it is confirmed. Rows from before this column read as confirmed.
+    # The default is "confirmed" on purpose (the startup column auto-add backfills existing
+    # rows with it): the two places that start a run set "draft" explicitly.
+    load_status: Mapped[str] = mapped_column(
+        String(20), default="confirmed", server_default="confirmed", nullable=False
+    )
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
