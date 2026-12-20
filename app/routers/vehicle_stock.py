@@ -26,7 +26,7 @@ from app.models import (
 from app.core.pagination import paginate
 from app.schemas.pagination import PaginatedResponse
 from app.services import day_end_service
-from app.services import delivery_service, stock_service
+from app.services import delivery_service, stock_service, vehicle_session_service
 from app.schemas.vehicle_stock import (
     DeliveryLoadOut,
     EditLoadBody,
@@ -179,10 +179,12 @@ def load_vehicle(
         loading, results = delivery_service.load(db, user, delivery, wanted=wanted)
         db.commit()
         db.refresh(delivery)
+        db.refresh(loading)
         return DeliveryLoadOut(
             loading_id=loading.id,
             delivery_id=delivery.id,
             status=delivery.status,
+            load_status=loading.load_status,
             items=[LoadedLineOut(**row) for row in results],
         )
 
@@ -257,6 +259,7 @@ def load_vehicle(
         warehouse_id=warehouse.id,
         date=payload.date or datetime.now(timezone.utc),
         status="active",
+        load_status=vehicle_session_service.DRAFT,
     )
 
     for it in payload.items:
@@ -302,6 +305,7 @@ def load_vehicle(
     db.add(loading)
     db.commit()
     db.refresh(loading)
+    vehicle_session_service.annotate(db, org_id, [loading])
     return loading
 
 
@@ -311,7 +315,8 @@ def get_current_stock(
     user: User = Depends(_view),
     db: Session = Depends(get_db),
 ) -> VehicleLoading:
-    """Retrieve what's currently loaded on a delivery partner's vehicle (active session)."""
+    """Retrieve what's currently loaded on a delivery partner's vehicle (active session).
+    An active session from an earlier day is returned with `carried_over: true`."""
     org_id = _org_id(user)
     # An "own"-scope user may only look up their own current stock — the path
     # param alone (any other partner's user id) must not grant access.
@@ -334,6 +339,7 @@ def get_current_stock(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No active loading session found for this delivery partner.",
         )
+    vehicle_session_service.annotate(db, org_id, [loading])
     return loading
 
 
@@ -410,8 +416,11 @@ def add_extra_load(
                 )
             )
 
+    if payload.items:
+        vehicle_session_service.mark_stock_changed(loading)
     db.commit()
     db.refresh(loading)
+    vehicle_session_service.annotate(db, org_id, [loading])
     return loading
 
 
@@ -565,8 +574,11 @@ def edit_load(
             line.extra_qty = (line.extra_qty or 0) - from_extra
             line.loaded_qty = (line.loaded_qty or 0) - (back - from_extra)
 
+    if plan:
+        vehicle_session_service.mark_stock_changed(loading)
     db.commit()
     db.refresh(loading)
+    vehicle_session_service.annotate(db, org_id, [loading])
     return loading
 
 
@@ -632,6 +644,38 @@ def record_returns(
     loading.status = "closed"
     db.commit()
     db.refresh(loading)
+    vehicle_session_service.annotate(db, org_id, [loading])
+    return loading
+
+
+@router.post("/{id}/confirm", response_model=VehicleLoadingOut)
+def confirm_load(
+    id: str,
+    user: User = Depends(_edit),
+    _unlocked: User = Depends(require_unlocked_org),
+    db: Session = Depends(get_db),
+) -> VehicleLoading:
+    """Confirm what is loaded on the vehicle: load_status becomes `confirmed`.
+
+    The owning delivery partner (or an org-wide user such as Admin) confirms after the
+    first load (draft) and again after any extra load or Edit Load (pending). Already
+    confirmed: returns the session unchanged. No stock moves.
+
+    Refused: the run is closed (409 LOADING_SESSION_CLOSED), or nothing is loaded on it
+    (409 LOAD_EMPTY). Another partner's session reads as 404.
+    """
+    org_id = _org_id(user)
+    loading = _owned(db, id, org_id, user)
+    loading = lock_owned(db, VehicleLoading, loading.id, org_id)
+    if loading.status != "active":
+        raise _load_conflict("LOADING_SESSION_CLOSED", "This vehicle run is closed; there is nothing to confirm.")
+    if vehicle_session_service.loaded_units(loading) <= 0:
+        raise _load_conflict("LOAD_EMPTY", "Nothing is loaded on this vehicle run yet. Load stock first.")
+    if loading.load_status != vehicle_session_service.CONFIRMED:
+        loading.load_status = vehicle_session_service.CONFIRMED
+        db.commit()
+        db.refresh(loading)
+    vehicle_session_service.annotate(db, org_id, [loading])
     return loading
 
 
@@ -763,7 +807,9 @@ def list_all_loadings(
         default_order=[VehicleLoading.date.desc(), VehicleLoading.created_at.desc(), VehicleLoading.id.desc()],
         secondary_key=VehicleLoading.id.desc(),
     )
-    return paginate(q, page=page, page_size=page_size)
+    result = paginate(q, page=page, page_size=page_size)
+    vehicle_session_service.annotate(db, org_id, result.items)
+    return result
 
 
 
@@ -791,6 +837,9 @@ def _summary(loading: VehicleLoading) -> VehicleLoadSummaryOut:
         available_units=max(loaded - delivered - returned, 0),
         item_count=len(items),
         status=loading.status,
+        load_status=loading.load_status,
+        session_date=getattr(loading, "session_date", None),
+        carried_over=getattr(loading, "carried_over", False),
         updated_at=loading.updated_at,
     )
 
@@ -826,6 +875,7 @@ def todays_vehicle_loads(
     )
     rows = q.order_by(VehicleLoading.date.desc(), VehicleLoading.id.desc()).all()
     rows.sort(key=lambda r: r.status != "active")  # stable: active first, newest first within
+    vehicle_session_service.annotate(db, org_id, rows)
     return [_summary(r) for r in rows]
 
 
@@ -882,6 +932,7 @@ def vehicle_load_history(
         secondary_key=VehicleLoading.id.desc(),
     )
     result = paginate(q, page=page, page_size=page_size)
+    vehicle_session_service.annotate(db, org_id, result.items)
     return PaginatedResponse[VehicleLoadSummaryOut](
         items=[_summary(r) for r in result.items],
         total=result.total,
@@ -899,4 +950,7 @@ def get_loading_session(
 ) -> VehicleLoading:
     """One loading session by id (active or closed) -- the detail page for a row of
     /today or /history. An "own"-scope user only reaches their own sessions."""
-    return _owned(db, id, _org_id(user), user)
+    org_id = _org_id(user)
+    loading = _owned(db, id, org_id, user)
+    vehicle_session_service.annotate(db, org_id, [loading])
+    return loading

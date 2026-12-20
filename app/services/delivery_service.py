@@ -903,6 +903,7 @@ def load(
     from app.services import day_end_service
     day_end_service.require_stock_day_open(db, delivery.organization_id, delivery.delivery_partner_id)
     org_id = delivery.organization_id
+    from app.services import vehicle_session_service
     db.execute(sa_update(Delivery).where(Delivery.id == delivery.id).values(status=Delivery.status))
     db.refresh(delivery)
     locked_items = (
@@ -978,6 +979,7 @@ def load(
             warehouse_id=warehouse.id,
             date=datetime.now(timezone.utc),
             status="active",
+            load_status=vehicle_session_service.DRAFT,
         )
         db.add(loading)
         db.flush()
@@ -1115,6 +1117,7 @@ def load(
             )
             loading.items.append(match)
         match.loaded_qty = int((match.loaded_qty or 0) + quantity)
+        vehicle_session_service.mark_stock_changed(loading)
 
         item.loaded_quantity = round((item.loaded_quantity or 0) + quantity, 3)
         results.append(

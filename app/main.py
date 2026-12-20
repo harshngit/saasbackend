@@ -74,6 +74,7 @@ from app.routers import (
     customers,
     dashboard,
     deliveries,
+    delivery_whatsapp,
     expenses,
     files,
     follow_ups,
@@ -385,6 +386,7 @@ app.include_router(warehouses.router)
 app.include_router(suppliers.router)
 app.include_router(sales_orders.router)
 app.include_router(order_whatsapp.router)
+app.include_router(delivery_whatsapp.router)
 app.include_router(purchases.router, prefix="/purchase-invoices")
 app.include_router(purchases.router, prefix="/purchases")
 app.include_router(grns.router)
