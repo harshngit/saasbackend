@@ -57,7 +57,18 @@ def create_razorpay_order(
             detail="Selected plan does not exist or is no longer available",
         )
 
-    payment = billing_service.create_order(db, org, admin, plan, payload.billing_cycle)
+    # A free plan (price 0 for this cycle) needs no payment; Razorpay would reject the order.
+    if billing_service._plan_price(plan, payload.billing_cycle) <= 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This plan needs no payment")
+
+    try:
+        payment = billing_service.create_order(db, org, admin, plan, payload.billing_cycle)
+    except billing_service.RazorpayOrderFailed:
+        logger.warning("Razorpay order create failed: org=%s plan=%s", org.id, plan.id, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not start the payment with Razorpay. Please try again.",
+        ) from None
 
     return RazorpayOrderResponse(
         order_id=payment.razorpay_order_id,

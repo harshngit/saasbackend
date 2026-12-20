@@ -16,11 +16,21 @@ from typing import Any
 
 try:
     import razorpay
+    import requests  # a dependency of the razorpay SDK
     _SignatureVerificationError = razorpay.errors.SignatureVerificationError
+    # What client.order.create() raises when Razorpay does not create the order: the SDK's
+    # API errors (no common base class) and the network errors it re-raises from requests.
+    _RAZORPAY_CALL_ERRORS: tuple[type[BaseException], ...] = (
+        razorpay.errors.BadRequestError,
+        razorpay.errors.GatewayError,
+        razorpay.errors.ServerError,
+        requests.exceptions.RequestException,
+    )
 except (ImportError, AttributeError):
     razorpay = None
     class _SignatureVerificationError(Exception):
         pass
+    _RAZORPAY_CALL_ERRORS = ()
 from sqlalchemy.orm import Session, lazyload
 
 from app.core.config import settings
@@ -69,6 +79,10 @@ def _plan_price(plan: Plan, billing_cycle: BillingCycle) -> float:
     return plan.price_monthly if billing_cycle == BillingCycle.MONTHLY else plan.price_yearly
 
 
+class RazorpayOrderFailed(Exception):
+    """Razorpay did not create the order (API, gateway or server error, or a network error)."""
+
+
 # --------------------------------- order -----------------------------------
 
 
@@ -86,18 +100,21 @@ def create_order(
     payment_id = str(uuid.uuid4())
 
     client = _client()
-    razorpay_order = client.order.create(
-        data={
-            "amount": amount_paise,
-            "currency": "INR",
-            "receipt": payment_id,
-            "notes": {
-                "organization_id": org.id,
-                "plan_id": plan.id,
-                "billing_cycle": billing_cycle.value,
-            },
-        }
-    )
+    try:
+        razorpay_order = client.order.create(
+            data={
+                "amount": amount_paise,
+                "currency": "INR",
+                "receipt": payment_id,
+                "notes": {
+                    "organization_id": org.id,
+                    "plan_id": plan.id,
+                    "billing_cycle": billing_cycle.value,
+                },
+            }
+        )
+    except _RAZORPAY_CALL_ERRORS as exc:
+        raise RazorpayOrderFailed(str(exc)) from exc
 
     payment = SubscriptionPayment(
         id=payment_id,
