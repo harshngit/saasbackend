@@ -1,0 +1,87 @@
+{
+  // DEV server (Phase 2): worker "crm-saas-backend-dev".
+  //
+  // SAME Cloudflare account as production (decision 2026-12-20). That account also holds
+  // crm-saas-backend (production), bsmart-backend and bsmart-backend-dev: none of them may
+  // ever be deployed to or changed from here. Safety comes from the worker NAME below,
+  // which scripts/deploy_dev.ps1 parses from this file and checks before every wrangler
+  // command, and which it always passes as -c wrangler.dev.jsonc.
+  // Never run a plain "npx wrangler deploy" from the repo root: that uses wrangler.jsonc
+  // (production).
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "crm-saas-backend-dev",
+  // Same account as wrangler.jsonc (production). Pinned so wrangler never asks which
+  // account to use; the deploy script also checks "wrangler whoami" can see it.
+  "account_id": "fe91aefd4fc01969dc0df33dd88906df",
+  "main": "worker/src/dev.js",
+  "compatibility_date": "2026-09-01",
+  // false: every deploy sets exactly the vars below; anything set by hand in the dashboard
+  // is removed on the next deploy, so dev can never drift.
+  "keep_vars": false,
+  "workers_dev": true,
+
+  "observability": {
+    "enabled": true
+  },
+
+  // No "routes": dev is reached only at https://crm-saas-backend-dev.bsmart.workers.dev
+  // No "triggers": no keep-warm cron on dev (it sleeps; the first call after idle is a cold start).
+
+  // Plain vars, not secrets: set on every deploy, so they cannot be forgotten.
+  // No MSG91_* vars at all: dev never sends OTP SMS or WhatsApp.
+  // Secrets (DATABASE_URL, JWT_SECRET, R2_*, RAZORPAY_* ...) are set only with
+  // scripts/deploy_dev.ps1 -Secret NAME and never appear in this file.
+  "vars": {
+    "ENABLE_DOCS": "true",
+    "RUN_STARTUP_MIGRATIONS": "false",
+    "WHATSAPP_ENABLED": "false",
+    "PUSH_NOTIFICATIONS_ENABLED": "false",
+    // DEV ONLY: /auth/forgot-password returns the reset token, because dev sends no email.
+    "EXPOSE_RESET_TOKEN": "true",
+    "BUILD_TAG": "dev",
+    "PUBLIC_BASE_URL": "https://crm-saas-backend-dev.bsmart.workers.dev",
+    // Origins allowed to call the dev API from a browser, comma separated. Add the dev web
+    // frontend here when it exists. localhost / 127.0.0.1 are already allowed by the app and
+    // the worker. deploy_dev.ps1 -Deploy refuses "PLACEHOLDER" and any "asynk.in" domain.
+    "CORS_ORIGINS": "https://crm-saas-backend-dev.bsmart.workers.dev"
+  },
+
+  // "basic" = 1/4 vCPU, 1 GiB memory, 4 GB disk: the smallest type that comfortably holds
+  // this FastAPI app (SQLAlchemy, firebase-admin, openpyxl, PDF generation). "lite"
+  // (256 MiB) is too small for it. Production uses standard-1. If dev runs out of memory on
+  // big Excel imports or PDFs, raise this to "standard-1". The idle sleep (10 minutes) is
+  // set in worker/src/dev.js (sleepAfter), not here.
+  "containers": [
+    {
+      "class_name": "CrmSaasBackendDev",
+      "image": "./Dockerfile",
+      "instance_type": "basic",
+      "max_instances": 1,
+      "constraints": {
+        "regions": [
+          "APAC"
+        ]
+      }
+    }
+  ],
+
+  // Same Durable Object layout as production (wrangler.jsonc): binding CRM_BACKEND, declared
+  // through "exports" with SQLite storage; production has no "migrations" block, so neither
+  // does dev. Only the class name differs (CrmSaasBackendDev), so the dev container
+  // application can never be the production one.
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CRM_BACKEND",
+        "class_name": "CrmSaasBackendDev"
+      }
+    ]
+  },
+
+  "exports": {
+    "CrmSaasBackendDev": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  }
+}

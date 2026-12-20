@@ -1,0 +1,292 @@
+# Deploy or configure the DEV server ONLY: worker "crm-saas-backend-dev".
+#
+# The dev worker lives in the SAME Cloudflare account as production (crm-saas-backend) and
+# the bsmart workers (bsmart-backend, bsmart-backend-dev). An account check cannot tell them
+# apart, so this script guards on the worker NAME instead. Before ANY wrangler command it:
+#   1. refuses unless the current git branch is "dev";
+#   2. refuses unless wrangler.dev.jsonc exists, parses it as JSON (comments stripped) and
+#      requires its "name" to be exactly crm-saas-backend-dev (and never crm-saas-backend,
+#      bsmart-backend or bsmart-backend-dev), plus the dev entry file, dev class, no routes,
+#      no cron, no "env" sections, no MSG91 / WhatsApp / push configuration;
+#   3. runs "npx wrangler whoami", prints the account and the worker name, and waits for
+#      you to type DEV.
+# Every wrangler command passes -c wrangler.dev.jsonc. The config path is fixed: the script
+# cannot be pointed at the root wrangler.jsonc (production).
+#
+#   .\scripts\deploy_dev.ps1 -Check                 all guards + "wrangler deploy --dry-run" (nothing uploaded)
+#   .\scripts\deploy_dev.ps1 -Secret DATABASE_URL   set one dev secret (value typed at a hidden prompt)
+#   .\scripts\deploy_dev.ps1 -ListSecrets           names of the dev worker's secrets
+#   .\scripts\deploy_dev.ps1 -Deploy                deploy the committed code of branch "dev", then wait for /health
+#   .\scripts\deploy_dev.ps1 -Deploy -AllowDirty    same, with uncommitted changes (tagged "-dirty")
+#   .\scripts\deploy_dev.ps1 -Health                only GET /health and /docs on the dev URL (no wrangler)
+#
+# -Deploy writes .deploy-marker ("<tag> <time>", kept out of git through .git/info/exclude),
+# so /health "build" shows the dev tag, and it waits until /health reports that build.
+# If wrangler asks to import a configuration that "differs from remote", answer n.
+param(
+    [switch]$Check,
+    [switch]$Deploy,
+    [switch]$AllowDirty,
+    [switch]$ListSecrets,
+    [switch]$Health,
+    [string]$Secret,
+    [int]$HealthTimeoutSec = 300
+)
+# Guards use throw (always stops). Not $ErrorActionPreference = "Stop" globally: PowerShell
+# 5.1 would treat wrangler's progress output on stderr as a failure.
+
+# ---- Fixed values (deliberately not parameters) -------------------------------------------
+$DevWorker = "crm-saas-backend-dev"
+$DevClass = "CrmSaasBackendDev"
+$DevMain = "worker/src/dev.js"
+$DevUrl = "https://crm-saas-backend-dev.bsmart.workers.dev"
+$DevBranch = "dev"
+$Config = "wrangler.dev.jsonc"
+$ProtectedWorkers = @("crm-saas-backend", "bsmart-backend", "bsmart-backend-dev")
+# A dev DATABASE_URL must contain at least one of these (dev role, dev database name).
+$DevDbMarkers = @("crm_dev", "crm-saas-dev")
+$DevBucket = "crm-saas-dev-files"
+# Hosts of the production web app / API: a dev secret must never point at them.
+$ProdHosts = @("crm-saas.asynk.in", "api.asynk.in", "crm-saas-backend.bsmart.workers.dev")
+
+# Secrets the dev worker may have. Values are never printed. Not here on purpose:
+# MSG91_* (no OTP SMS, no WhatsApp), FIREBASE_* (no push), SMTP_* / EMAIL_* (no real email;
+# EXPOSE_RESET_TOKEN=true instead), and everything set as a plain var in wrangler.dev.jsonc
+# (a name cannot be both a var and a secret).
+$AllowedSecrets = @(
+    "DATABASE_URL", "JWT_SECRET", "FIELD_ENCRYPTION_KEY",
+    "FRONTEND_URL", "FRONTEND_RESET_URL",
+    "SUPER_ADMIN_EMAIL", "SUPER_ADMIN_PASSWORD", "SUPER_ADMIN_NAME",
+    "R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_NAME",
+    "RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET",
+    "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REDIRECT_URI",
+    "CLIENT_IP_HEADER", "LOG_LEVEL"
+)
+$ForbiddenSecretPrefixes = @("MSG91_", "FIREBASE_", "WHATSAPP_", "PUSH_")
+
+Set-Location (Split-Path -Parent $PSScriptRoot)
+
+# ---- Helpers ------------------------------------------------------------------------------
+function ConvertFrom-Jsonc([string]$Text) {
+    # Strip // and /* */ comments outside strings, then trailing commas, then parse as JSON.
+    $sb = New-Object System.Text.StringBuilder
+    $i = 0; $n = $Text.Length; $inString = $false
+    while ($i -lt $n) {
+        $c = $Text[$i]
+        if ($inString) {
+            [void]$sb.Append($c)
+            if ($c -eq [char]'\' -and $i + 1 -lt $n) { [void]$sb.Append($Text[$i + 1]); $i += 2; continue }
+            if ($c -eq [char]'"') { $inString = $false }
+            $i++; continue
+        }
+        if ($c -eq [char]'"') { $inString = $true; [void]$sb.Append($c); $i++; continue }
+        if ($c -eq [char]'/' -and $i + 1 -lt $n -and $Text[$i + 1] -eq [char]'/') {
+            while ($i -lt $n -and $Text[$i] -ne [char]"`n") { $i++ }
+            continue
+        }
+        if ($c -eq [char]'/' -and $i + 1 -lt $n -and $Text[$i + 1] -eq [char]'*') {
+            $end = $Text.IndexOf("*/", $i + 2)
+            if ($end -lt 0) { throw "$Config has an unclosed /* comment. Stopping." }
+            $i = $end + 2; continue
+        }
+        [void]$sb.Append($c); $i++
+    }
+    $json = [regex]::Replace($sb.ToString(), ',(\s*[}\]])', '$1')
+    try { return ($json | ConvertFrom-Json) } catch { throw "$Config is not valid JSON(C): $($_.Exception.Message) Stopping." }
+}
+
+function Has-Property($Object, [string]$Name) {
+    return ($null -ne $Object) -and ($Object.PSObject.Properties.Name -contains $Name)
+}
+
+function Assert-DevBranch {
+    $current = (git rev-parse --abbrev-ref HEAD 2>$null)
+    if (-not $current) { throw "Not a git checkout: cannot tell which branch is being used. Stopping." }
+    if ($current -ne $DevBranch) { throw "On branch '$current'. The dev server is only touched from branch '$DevBranch'. Stopping." }
+}
+
+function Get-DevConfig {
+    if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) { throw "$Config not found in $(Get-Location). Stopping (never fall back to wrangler.jsonc)." }
+    if ((Split-Path -Leaf (Resolve-Path -LiteralPath $Config)) -ne $Config) { throw "Unexpected config path. Stopping." }
+    $text = Get-Content -LiteralPath $Config -Raw
+    $cfg = ConvertFrom-Jsonc $text
+
+    # The worker name, as wrangler reads it (parsed, not a text search).
+    $name = [string]$cfg.name
+    if ($ProtectedWorkers -contains $name) { throw "$Config names the protected worker '$name'. Stopping: only '$DevWorker' may be touched." }
+    if ($name -cne $DevWorker) { throw "$Config names worker '$name', not '$DevWorker'. Stopping." }
+
+    # "env" sections can rename the worker with -e / CLOUDFLARE_ENV: not allowed here.
+    if (Has-Property $cfg "env") { throw "$Config has an 'env' section (it could change the worker name). Stopping." }
+    if ($cfg.main -ne $DevMain) { throw "$Config main is '$($cfg.main)', expected '$DevMain'. Stopping." }
+    if ((Has-Property $cfg "routes") -or (Has-Property $cfg "route")) { throw "$Config has routes; dev uses only its workers.dev URL. Stopping." }
+    if (Has-Property $cfg "triggers") { throw "$Config has triggers (cron); dev has no keep-warm. Stopping." }
+    if ($cfg.keep_vars -eq $true) { throw "$Config has keep_vars true; dev must set exactly its own vars. Stopping." }
+
+    foreach ($c in @($cfg.containers)) {
+        if ($c.class_name -cne $DevClass) { throw "$Config container class is '$($c.class_name)', expected '$DevClass'. Stopping." }
+    }
+    $bindings = @($cfg.durable_objects.bindings)
+    if ($bindings.Count -lt 1) { throw "$Config has no Durable Object binding. Stopping." }
+    foreach ($b in $bindings) {
+        if ($b.class_name -cne $DevClass) { throw "$Config Durable Object binding uses class '$($b.class_name)', expected '$DevClass'. Stopping." }
+        if (Has-Property $b "script_name") { throw "$Config binds a Durable Object of another worker (script_name). Stopping." }
+    }
+
+    # No MSG91 / WhatsApp / push configuration on dev.
+    if ($text -match "MSG91_") { throw "$Config mentions MSG91_: dev never sends OTP SMS or WhatsApp. Stopping." }
+    $vars = $cfg.vars
+    if ([string]$vars.WHATSAPP_ENABLED -ne "false") { throw "WHATSAPP_ENABLED must be ""false"" on dev. Stopping." }
+    if ([string]$vars.PUSH_NOTIFICATIONS_ENABLED -ne "false") { throw "PUSH_NOTIFICATIONS_ENABLED must be ""false"" on dev. Stopping." }
+    if ([string]$vars.PUBLIC_BASE_URL -ne $DevUrl) { throw "PUBLIC_BASE_URL must be $DevUrl. Stopping." }
+    return $cfg
+}
+
+function Confirm-DevTarget($Cfg) {
+    Write-Host "Checking the Cloudflare login (npx wrangler whoami -c $Config) ..."
+    $who = (& npx wrangler whoami -c $Config) | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "wrangler whoami failed (exit $LASTEXITCODE). Run 'npx wrangler login' first. Stopping." }
+    $accountId = [string]$Cfg.account_id
+    $accountLine = $null
+    if ($accountId) {
+        $accountLine = ($who -split "`r?`n" | Where-Object { $_ -match [regex]::Escape($accountId) } | Select-Object -First 1)
+        if (-not $accountLine) { throw "The account_id in $Config is not one of the accounts this login can see. Stopping." }
+    }
+    Write-Host ""
+    Write-Host "=================================================================="
+    if ($accountLine) { Write-Host "Account : $(($accountLine -replace '[\u2502|]', ' ').Trim())" }
+    else { Write-Host "Account : (no account_id in $Config; wrangler will use the login's account)"; Write-Host $who }
+    Write-Host "Worker  : $DevWorker   (config: $Config)"
+    Write-Host "URL     : $DevUrl"
+    Write-Host "Never   : $($ProtectedWorkers -join ', ')"
+    Write-Host "=================================================================="
+    $answer = Read-Host "Type DEV to continue"
+    if ($answer -cne "DEV") { throw "Stopped: you did not type DEV." }
+}
+
+function Test-DevHealth {
+    foreach ($path in "/health", "/docs") {
+        try {
+            $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri "$DevUrl$path"
+            $body = if ($path -eq "/health") { $r.Content } else { "(page, $($r.Content.Length) bytes)" }
+            Write-Host "GET $path -> $($r.StatusCode) $body"
+        } catch {
+            Write-Host "GET $path -> FAILED: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Assert-DevSecretValue([string]$Name, [string]$Value) {
+    # Never print $Value. Refuse values that look like production.
+    if (-not $Value) { throw "Empty value. Nothing was set." }
+    if ($Value -match "crm_backend") { throw "The value contains 'crm_backend' (the production database role). Nothing was set." }
+    if ($Value -match "rzp_live_") { throw "The value contains a Razorpay LIVE key. Dev uses TEST keys only. Nothing was set." }
+    foreach ($h in $ProdHosts) {
+        if ($Value -match [regex]::Escape($h)) { throw "The value points at production ($h). Nothing was set." }
+    }
+    switch ($Name) {
+        "DATABASE_URL" {
+            # Same rule as scripts/dev_db_guard.py ("crm_backend" was refused above for every value).
+            $matched = @($DevDbMarkers | Where-Object { $Value.Contains($_) })
+            if ($matched.Count -eq 0) { throw "DATABASE_URL contains neither the dev role 'crm_dev' nor the dev database name 'crm-saas-dev'. Nothing was set." }
+            Write-Host "DATABASE_URL accepted as dev. Marker(s) matched: $($matched -join ', ')"
+        }
+        "RAZORPAY_KEY_ID" {
+            if (-not $Value.StartsWith("rzp_test_")) { throw "RAZORPAY_KEY_ID must be a TEST key (rzp_test_...). Nothing was set." }
+        }
+        "R2_BUCKET_NAME" {
+            if ($Value -cne $DevBucket) { throw "R2_BUCKET_NAME must be '$DevBucket'. Nothing was set." }
+        }
+    }
+}
+
+# ---- Modes --------------------------------------------------------------------------------
+$modes = @($Check, $Deploy, $ListSecrets, $Health, [bool]$Secret) | Where-Object { $_ }
+if (@($modes).Count -ne 1) { Write-Host "Use exactly one of: -Check, -Secret NAME, -ListSecrets, -Deploy, -Health."; exit 1 }
+
+if ($Health) { Test-DevHealth; exit 0 }   # plain HTTPS GETs to the dev URL; no wrangler
+
+# Every mode below runs wrangler: all guards first.
+Assert-DevBranch
+$cfg = Get-DevConfig
+
+if ($Secret) {
+    # Name checks first, before any login check or prompt.
+    foreach ($p in $ForbiddenSecretPrefixes) {
+        if ($Secret.StartsWith($p)) { throw "'$Secret' is not allowed on dev ($($p)* is never configured on dev). Stopping." }
+    }
+    if ($AllowedSecrets -cnotcontains $Secret) { throw "'$Secret' is not an allowed dev secret. Allowed: $($AllowedSecrets -join ', ')." }
+    if (Has-Property $cfg.vars $Secret) { throw "'$Secret' is a plain var in $Config; change it there, not as a secret. Stopping." }
+}
+
+Confirm-DevTarget $cfg
+
+if ($Secret) {
+    $secure = Read-Host "Value for $Secret on $DevWorker (hidden)" -AsSecureString
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try {
+        $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+        Assert-DevSecretValue $Secret $plain
+        # Sent to wrangler on stdin, so it never appears on the command line or the screen.
+        $plain | & npx wrangler secret put $Secret -c $Config
+        $code = $LASTEXITCODE
+    } finally {
+        $plain = $null
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+    exit $code
+}
+
+if ($ListSecrets) { & npx wrangler secret list -c $Config; exit $LASTEXITCODE }
+
+# CORS_ORIGINS must be filled in and must not name a production domain.
+$corsProblem = $null
+$cors = [string]$cfg.vars.CORS_ORIGINS
+if ($cors -match "PLACEHOLDER") { $corsProblem = "CORS_ORIGINS in $Config is still a PLACEHOLDER." }
+elseif ($cors -match "asynk\.in") { $corsProblem = "CORS_ORIGINS in $Config names a production domain (asynk.in)." }
+
+if ($Check) {
+    # All guards above have run (branch, parsed config, whoami + typed DEV). Dry run only:
+    # wrangler builds the bundle into .wrangler-dev-dryrun and uploads nothing.
+    if ($corsProblem) { Write-Host "Note: $corsProblem -Deploy will refuse." }
+    & npx wrangler deploy -c $Config --dry-run --outdir .wrangler-dev-dryrun
+    exit $LASTEXITCODE
+}
+
+if ($Deploy) {
+    if ($corsProblem) { throw "$corsProblem Stopping." }
+    $commit = (git rev-parse --short HEAD 2>$null)
+    if (-not $commit) { throw "Not a git checkout: cannot tell which code is being deployed." }
+    # Keep the marker out of git, as the production script does, so it never makes the tree dirty.
+    $exclude = ".git/info/exclude"
+    if (-not (Select-String -Path $exclude -Pattern "^\.deploy-marker$" -Quiet -ErrorAction SilentlyContinue)) {
+        Add-Content -Path $exclude -Value ".deploy-marker"
+    }
+    $dirty = (git status --porcelain 2>$null)
+    if ($dirty -and -not $AllowDirty) { throw "Uncommitted changes. Commit them locally first, or pass -AllowDirty." }
+    $tag = "dev-$commit" + $(if ($dirty) { "-dirty" } else { "" })
+    # /health reads the first word of /app/.deploy-marker before BUILD_TAG, so a stale marker
+    # would show the wrong build: write it fresh every time.
+    Set-Content -Path ".deploy-marker" -Value "$tag $(Get-Date -Format 'yyyyMMdd-HHmmss')" -Encoding ascii
+    Write-Host "Deploying $DevWorker (dev), build $tag. Not touched: $($ProtectedWorkers -join ', ')."
+    Write-Host "If wrangler asks to import a configuration that differs from remote, answer n."
+    & npx wrangler deploy -c $Config --containers-rollout immediate --var "BUILD_TAG:$tag"
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Write-Host "Waiting for $DevUrl/health to report build $tag (up to $HealthTimeoutSec s)..."
+    $deadline = (Get-Date).AddSeconds($HealthTimeoutSec)
+    $ok = $false
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $h = Invoke-RestMethod -TimeoutSec 60 -Uri "$DevUrl/health"
+            Write-Host "  build=$($h.build) database=$($h.database)"
+            if ($h.build -eq $tag -and $h.database -eq "ok") { $ok = $true; break }
+        } catch {
+            Write-Host "  not ready: $($_.Exception.Message)"
+        }
+        Start-Sleep -Seconds 15
+    }
+    Test-DevHealth
+    if (-not $ok) { Write-Host "FAILED: /health did not report build $tag with database ok in $HealthTimeoutSec s."; exit 1 }
+    Write-Host "OK: dev runs build $tag."
+    exit 0
+}
