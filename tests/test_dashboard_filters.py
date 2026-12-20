@@ -357,7 +357,10 @@ def test_multi_value_dashboard_filters():
     rp = lambda q: dash(q)["receivables_payables"]  # noqa: E731
     assert rp(f"&customer_id={C1}")["receivables"] == 100.0
     assert rp(f"&customer_id={C1}&customer_id={C2}")["receivables"] == 350.0
-    assert rp(f"&supplier_id={S1},{S2}")["payables"] == 100.0
+    # Payables follow the Supplier Outstanding report (open recorded supplier invoices):
+    # these suppliers have only an opening balance (40 + 60) and no supplier invoice, so 0.
+    # tests/test_dashboard_payables_match_report.py covers the figure itself.
+    assert rp(f"&supplier_id={S1},{S2}")["payables"] == 0.0
     # The warehouse filter never started narrowing sales (no new business filtering).
     assert sales(f"&warehouse_id={A},{B}") == sales("") == 70.0
 

@@ -35,7 +35,7 @@ from app.models import (
     PurchaseInvoice,
     SalesOrder,
     SalesOrderItem,
-    Supplier,
+    SupplierInvoice,
     SupplierPayment,
     User,
     WarehouseStock,
@@ -308,16 +308,35 @@ def _receivables_payables(
     customers = customers.with_entities(Customer.id, Customer.outstanding_balance).all()
     receivables = round(sum(max(c.outstanding_balance or 0, 0) for c in customers), 2)
 
-    suppliers = db.query(Supplier).filter(Supplier.organization_id == eff_org)
-    if supplier_ids:
-        suppliers = suppliers.filter(Supplier.id.in_(supplier_ids))
-    payables = round(sum(
-        max(round((opening or 0) + (purchased or 0) - (paid or 0), 2), 0)  # Supplier.outstanding_payable
-        for opening, purchased, paid in suppliers.with_entities(
-            Supplier.opening_balance, Supplier.total_purchases, Supplier.total_paid)
-    ), 2)
-
     now = datetime.now(timezone.utc)
+
+    # Payables and overdue payables use the Supplier Outstanding report's rule
+    # (report_service _supplier_outstanding), so the two figures agree: open recorded
+    # supplier invoices, outstanding = grand total - returns - paid; overdue once today is
+    # past the due date (an invoice with no due date is never overdue).
+    # Supplier.total_purchases is not kept up to date, so the supplier counters are not used.
+    from app.services.accounts_payable_service import _aware, query_open_payables_query
+
+    open_payables = query_open_payables_query(db, eff_org)
+    if supplier_ids:
+        open_payables = open_payables.filter(SupplierInvoice.supplier_id.in_(supplier_ids))
+    if warehouse_ids:
+        open_payables = open_payables.join(
+            PurchaseInvoice, PurchaseInvoice.id == SupplierInvoice.purchase_id
+        ).filter(PurchaseInvoice.warehouse_id.in_(warehouse_ids))
+    payables = 0.0
+    overdue_payables = 0.0
+    for grand_total, returned, amount_paid, due in open_payables.with_entities(
+        SupplierInvoice.grand_total, SupplierInvoice.return_amount, SupplierInvoice.amount_paid,
+        SupplierInvoice.due_date,
+    ):
+        # SupplierInvoice.outstanding_amount
+        outstanding = round(max((grand_total or 0.0) - (returned or 0.0) - (amount_paid or 0.0), 0.0), 2)
+        payables = round(payables + outstanding, 2)
+        due = _aware(due)
+        if due is not None and due.date() < now.date():
+            overdue_payables = round(overdue_payables + outstanding, 2)
+
     # Overdue receivables use the Customer Outstanding report's rule (report_service
     # customer_outstanding), so the two figures agree: open invoices, not void or cancelled;
     # overdue once today is past the due date, or the invoice date when there is none.
@@ -351,25 +370,6 @@ def _receivables_payables(
             ref = ref.replace(tzinfo=timezone.utc)
         if now.date() > ref.date():
             overdue_receivables = round(overdue_receivables + outstanding, 2)
-
-    purchases = db.query(PurchaseInvoice).filter(
-        PurchaseInvoice.organization_id == eff_org,
-        PurchaseInvoice.status == "approved",
-        PurchaseInvoice.payment_status != "paid",
-    )
-    if supplier_ids:
-        purchases = purchases.filter(PurchaseInvoice.supplier_id.in_(supplier_ids))
-    if warehouse_ids:
-        purchases = purchases.filter(PurchaseInvoice.warehouse_id.in_(warehouse_ids))
-    overdue_payables = 0.0
-    for issued, total, returned, amount_paid in purchases.with_entities(
-        PurchaseInvoice.invoice_date, PurchaseInvoice.total, PurchaseInvoice.return_amount, PurchaseInvoice.amount_paid
-    ):
-        if issued.tzinfo is None:
-            issued = issued.replace(tzinfo=timezone.utc)
-        if (now - issued).days > DEFAULT_DUE_DAYS:
-            # PurchaseInvoice.outstanding_balance
-            overdue_payables += round(max(total - (returned or 0.0) - (amount_paid or 0.0), 0.0), 2)
 
     return ReceivablesPayables(
         receivables=receivables,
