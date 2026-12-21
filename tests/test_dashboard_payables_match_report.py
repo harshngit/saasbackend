@@ -61,6 +61,9 @@ def env():
     import app.core.database as database
     from app.main import app
 
+    # The app's SessionLocal is global: remember its bind and put it back in teardown, so
+    # test modules that run after this one in the same session use the app's own engine.
+    original_bind = database.SessionLocal.kw.get("bind")
     database.SessionLocal.configure(bind=engine)
 
     def _get_db():
@@ -71,34 +74,38 @@ def env():
             db.close()
 
     app.dependency_overrides[get_db] = _get_db
-    c = TestClient(app)
-    r = c.post("/auth/register", json={"email": "owner@payables.example.com", "organization_name": "Pay Co",
-                                       "admin_name": "Owner", "password": "Secret123"})
-    assert r.status_code == 201, r.text
-    c.headers["Authorization"] = f"Bearer {r.json()['tokens']['access_token']}"
-    ids = {}
-    with SessionLocal() as db:
-        org = db.query(Organization).one()
-        org.plan_id = db.query(Plan).filter(Plan.name == "Enterprise").one().id
-        for name, ((opening, purchased, paid_total), bills, _, _) in CASES.items():
-            su = Supplier(organization_id=org.id, name=name, opening_balance=opening,
-                          total_purchases=purchased, total_paid=paid_total)
-            db.add(su)
-            db.flush()
-            for number, issued, due, total, returned, paid, status in bills:
-                pi = PurchaseInvoice(organization_id=org.id, invoice_number=number, supplier_id=su.id,
-                                     invoice_date=issued, status="approved", subtotal=total, total=total,
-                                     return_amount=returned, amount_paid=paid)
-                db.add(pi)
+    try:  # everything after the rebind, so a failing setup also restores it
+        c = TestClient(app)
+        r = c.post("/auth/register", json={"email": "owner@payables.example.com", "organization_name": "Pay Co",
+                                           "admin_name": "Owner", "password": "Secret123"})
+        assert r.status_code == 201, r.text
+        c.headers["Authorization"] = f"Bearer {r.json()['tokens']['access_token']}"
+        ids = {}
+        with SessionLocal() as db:
+            org = db.query(Organization).one()
+            org.plan_id = db.query(Plan).filter(Plan.name == "Enterprise").one().id
+            for name, ((opening, purchased, paid_total), bills, _, _) in CASES.items():
+                su = Supplier(organization_id=org.id, name=name, opening_balance=opening,
+                              total_purchases=purchased, total_paid=paid_total)
+                db.add(su)
                 db.flush()
-                db.add(SupplierInvoice(organization_id=org.id, supplier_id=su.id, purchase_id=pi.id,
-                                       supplier_invoice_number=number, supplier_invoice_date=issued,
-                                       due_date=due, status=status, subtotal=total, grand_total=total,
-                                       return_amount=returned, amount_paid=paid))
-            ids[name] = su.id
-        db.commit()
-    yield c, ids
-    app.dependency_overrides.pop(get_db, None)
+                for number, issued, due, total, returned, paid, status in bills:
+                    pi = PurchaseInvoice(organization_id=org.id, invoice_number=number, supplier_id=su.id,
+                                         invoice_date=issued, status="approved", subtotal=total, total=total,
+                                         return_amount=returned, amount_paid=paid)
+                    db.add(pi)
+                    db.flush()
+                    db.add(SupplierInvoice(organization_id=org.id, supplier_id=su.id, purchase_id=pi.id,
+                                           supplier_invoice_number=number, supplier_invoice_date=issued,
+                                           due_date=due, status=status, subtotal=total, grand_total=total,
+                                           return_amount=returned, amount_paid=paid))
+                ids[name] = su.id
+            db.commit()
+        yield c, ids
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        database.SessionLocal.configure(bind=original_bind)
+        engine.dispose()
 
 
 @pytest.mark.parametrize("name", list(CASES))
