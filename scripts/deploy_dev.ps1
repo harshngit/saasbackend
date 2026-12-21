@@ -63,6 +63,9 @@ $AllowedSecrets = @(
     "CLIENT_IP_HEADER", "LOG_LEVEL"
 )
 $ForbiddenSecretPrefixes = @("MSG91_", "FIREBASE_", "WHATSAPP_", "PUSH_")
+# Names that must not appear anywhere in the parsed wrangler.dev.jsonc (vars, bindings, ...).
+$ForbiddenConfigPrefixes = @("MSG91_", "FIREBASE_", "WHATSAPP_")
+$AllowedConfigNames = @("WHATSAPP_ENABLED")
 
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
@@ -105,13 +108,48 @@ function Assert-DevBranch {
     if ($current -ne $DevBranch) { throw "On branch '$current'. The dev server is only touched from branch '$DevBranch'. Stopping." }
 }
 
+function Test-ForbiddenConfigName([string]$Name) {
+    if ($AllowedConfigNames -ccontains $Name) { return $false }
+    $upper = $Name.ToUpperInvariant()
+    foreach ($p in $ForbiddenConfigPrefixes) { if ($upper.StartsWith($p)) { return $true } }
+    return $false
+}
+
+function Find-ForbiddenConfigNames($Node, [string]$Path) {
+    # Walks the PARSED config (comments are already gone): every property name and every
+    # string value, at any depth -- vars, binding names, secret lists, anything wrangler reads.
+    $found = @()
+    if ($null -eq $Node) { return $found }
+    if ($Node -is [string]) {
+        if (Test-ForbiddenConfigName $Node) { $found += "$Path = '$Node'" }
+        return $found
+    }
+    if ($Node -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($p in $Node.PSObject.Properties) {
+            $child = if ($Path) { "$Path.$($p.Name)" } else { $p.Name }
+            if (Test-ForbiddenConfigName $p.Name) { $found += $child }
+            $found += @(Find-ForbiddenConfigNames $p.Value $child)
+        }
+        return $found
+    }
+    if ($Node -is [System.Collections.IEnumerable]) {
+        $i = 0
+        foreach ($item in $Node) { $found += @(Find-ForbiddenConfigNames $item "$($Path)[$i]"); $i++ }
+    }
+    return $found
+}
+
 function Get-DevConfig {
     if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) { throw "$Config not found in $(Get-Location). Stopping (never fall back to wrangler.jsonc)." }
     if ((Split-Path -Leaf (Resolve-Path -LiteralPath $Config)) -ne $Config) { throw "Unexpected config path. Stopping." }
-    $text = Get-Content -LiteralPath $Config -Raw
-    $cfg = ConvertFrom-Jsonc $text
+    $cfg = ConvertFrom-Jsonc (Get-Content -LiteralPath $Config -Raw)
+    Assert-DevConfigObject $cfg
+    return $cfg
+}
 
-    # The worker name, as wrangler reads it (parsed, not a text search).
+function Assert-DevConfigObject($cfg) {
+    # Every check works on the parsed config only; comments in the file never matter.
+    # The worker name, as wrangler reads it.
     $name = [string]$cfg.name
     if ($ProtectedWorkers -contains $name) { throw "$Config names the protected worker '$name'. Stopping: only '$DevWorker' may be touched." }
     if ($name -cne $DevWorker) { throw "$Config names worker '$name', not '$DevWorker'. Stopping." }
@@ -133,13 +171,14 @@ function Get-DevConfig {
         if (Has-Property $b "script_name") { throw "$Config binds a Durable Object of another worker (script_name). Stopping." }
     }
 
-    # No MSG91 / WhatsApp / push configuration on dev.
-    if ($text -match "MSG91_") { throw "$Config mentions MSG91_: dev never sends OTP SMS or WhatsApp. Stopping." }
+    # No MSG91 / Firebase / WhatsApp configuration on dev (WHATSAPP_ENABLED alone is allowed,
+    # and must be "false", below).
+    $forbidden = @(Find-ForbiddenConfigNames $cfg "")
+    if ($forbidden.Count -gt 0) { throw "$Config configures MSG91 / Firebase / WhatsApp, which dev never uses: $($forbidden -join '; '). Stopping." }
     $vars = $cfg.vars
     if ([string]$vars.WHATSAPP_ENABLED -ne "false") { throw "WHATSAPP_ENABLED must be ""false"" on dev. Stopping." }
     if ([string]$vars.PUSH_NOTIFICATIONS_ENABLED -ne "false") { throw "PUSH_NOTIFICATIONS_ENABLED must be ""false"" on dev. Stopping." }
     if ([string]$vars.PUBLIC_BASE_URL -ne $DevUrl) { throw "PUBLIC_BASE_URL must be $DevUrl. Stopping." }
-    return $cfg
 }
 
 function Confirm-DevTarget($Cfg) {
