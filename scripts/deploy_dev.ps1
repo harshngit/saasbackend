@@ -287,40 +287,77 @@ function New-DevSecretValue([string]$Name) {
     return $value
 }
 
-function Invoke-WithStdin([string]$CommandLine, [string]$Value) {
-    # Runs $CommandLine (through cmd.exe, so npx.cmd works) and writes EXACTLY the bytes of
-    # $Value to its stdin: no newline, no BOM. "$Value | npx ..." would add CR LF, and
-    # "wrangler secret put" stores stdin as is, so the newline would become part of the
-    # secret. Returns the exit code. The value never appears on the command line or screen.
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Value)
+function Resolve-CmdExe {
+    # Full path of cmd.exe. $env:ComSpec is not always set (it was empty in one shell), so
+    # it is only one of the candidates.
+    $candidates = @($env:ComSpec, "$env:SystemRoot\System32\cmd.exe", "$env:windir\System32\cmd.exe")
+    foreach ($c in $candidates) { if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return (Resolve-Path -LiteralPath $c).Path } }
+    $cmd = Get-Command cmd.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    throw "cmd.exe was not found (ComSpec, SystemRoot\System32, PATH). Nothing was sent."
+}
+
+function Resolve-AppPath([string]$Name) {
+    # Full path of an application on PATH, e.g. npx.cmd or node.exe (never a .ps1 shim).
+    $cmd = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) { return $cmd.Source }
+    $where = @(& where.exe $Name 2>$null) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+    if ($where) { return [string]$where }
+    throw "$Name was not found on PATH. Install Node.js (it provides $Name) or open a new shell after installing it. Nothing was sent."
+}
+
+function Invoke-WithStdin([string]$ExePath, [string]$Arguments, [string]$Value) {
+    # Runs "$ExePath $Arguments" through cmd.exe (so a .cmd such as npx.cmd works) and writes
+    # EXACTLY the bytes of $Value to its stdin: no newline, no BOM. "$Value | npx ..." would
+    # add CR LF, and "wrangler secret put" stores stdin as is, so the newline would become
+    # part of the secret. stdout/stderr are not redirected: the output shows in the console.
+    # Returns the exit code (an int). The value is never on the command line, in the
+    # environment or printed. $ExePath and $Arguments must not contain secrets.
+    if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { throw "Program not found: '$ExePath'. Nothing was sent." }
+    $cmdExe = Resolve-CmdExe
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $env:ComSpec
-    $psi.Arguments = "/d /s /c `"$CommandLine`""
+    $psi.FileName = $cmdExe
+    # /s: cmd removes only the outermost quotes, so the quoted program path (which may
+    # contain spaces, e.g. C:\Program Files\nodejs\npx.cmd) survives.
+    $psi.Arguments = "/d /s /c `"`"$ExePath`" $Arguments`""
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
     $psi.WorkingDirectory = (Get-Location).Path
+    if (-not $psi.FileName) { throw "Internal error: no program to start (cmd.exe path is empty). Nothing was sent." }
+
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Value)
+    $p = $null
     # .NET Framework writes Console.InputEncoding's BOM into a redirected stdin. Use UTF-8
     # without BOM while the process starts, then restore.
     $oldEncoding = $null
     try { $oldEncoding = [Console]::InputEncoding; [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { $oldEncoding = $null }
-    try { $p = [System.Diagnostics.Process]::Start($psi) }
-    finally { if ($oldEncoding) { try { [Console]::InputEncoding = $oldEncoding } catch { } } }
     try {
+        try { $p = [System.Diagnostics.Process]::Start($psi) }
+        catch {
+            $why = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+            throw "Could not start '$cmdExe' to run '$ExePath': $why Nothing was sent."
+        }
+        finally { if ($oldEncoding) { try { [Console]::InputEncoding = $oldEncoding } catch { } } }
+        if (-not $p) { throw "Could not start '$cmdExe' to run '$ExePath' (no process). Nothing was sent." }
         $stream = $p.StandardInput.BaseStream
         $stream.Write($bytes, 0, $bytes.Length)
         $stream.Flush()
         $p.StandardInput.Close()
         $p.WaitForExit()
-        return $p.ExitCode
+        return [int]$p.ExitCode
     } finally {
         [Array]::Clear($bytes, 0, $bytes.Length)
-        $p.Dispose()
+        if ($p) { $p.Dispose() }
     }
 }
 
 function Send-DevSecret([string]$Name, [string]$Value) {
     # $Name is always from $AllowedSecrets, so it is safe on the command line.
-    return Invoke-WithStdin "npx wrangler secret put $Name -c $Config" $Value
+    $npx = Resolve-AppPath "npx.cmd"
+    Write-Host "Sending $Name to wrangler on stdin ($npx wrangler secret put $Name -c $Config) ..."
+    $code = Invoke-WithStdin $npx "wrangler secret put $Name -c $Config" $Value
+    Write-Host "wrangler secret put $Name exit code: $code"
+    return $code
 }
 
 function Test-DevSecretExists([string]$Name) {
