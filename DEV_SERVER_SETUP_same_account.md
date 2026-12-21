@@ -52,12 +52,12 @@ $env:DEV_DB_USERNAME = "<role username from PlanetScale Settings > Roles>"
    - **Expect the /health wait to fail.** No secrets are set yet, so the app has no DATABASE_URL. At most it starts on an empty, temporary SQLite file inside the container, with no data; the local `crm_saas.db` is not in the image (`.dockerignore`). The script then ends with "FAILED: /health did not report ...". That is expected here.
    - Go straight on to step 6: until then, dev runs with no secrets.
 
-**6. Set the dev secrets**, one at a time. The value is typed at a hidden prompt, and you type DEV each time.
+**6. Set the dev secrets**, one at a time. You type DEV each time. With `-Secret`, the value is typed at a hidden prompt. With `-GenerateSecret`, the script makes the value itself.
    ```powershell
    $env:DEV_DB_USERNAME = "<role username from PlanetScale Settings > Roles>"
-   .\scripts\deploy_dev.ps1 -Secret DATABASE_URL          # the DEV database; its username must equal DEV_DB_USERNAME
-   .\scripts\deploy_dev.ps1 -Secret JWT_SECRET            # NEW random value
-   .\scripts\deploy_dev.ps1 -Secret FIELD_ENCRYPTION_KEY  # NEW Fernet key
+   .\scripts\deploy_dev.ps1 -Secret DATABASE_URL                  # the DEV database; its username must equal DEV_DB_USERNAME
+   .\scripts\deploy_dev.ps1 -GenerateSecret JWT_SECRET            # NEW random value, generated and uploaded
+   .\scripts\deploy_dev.ps1 -GenerateSecret FIELD_ENCRYPTION_KEY  # NEW Fernet key, generated and uploaded
    .\scripts\deploy_dev.ps1 -Secret R2_ACCOUNT_ID
    .\scripts\deploy_dev.ps1 -Secret R2_ACCESS_KEY_ID      # the bucket-only token
    .\scripts\deploy_dev.ps1 -Secret R2_SECRET_ACCESS_KEY
@@ -67,6 +67,11 @@ $env:DEV_DB_USERNAME = "<role username from PlanetScale Settings > Roles>"
    .\scripts\deploy_dev.ps1 -Secret RAZORPAY_WEBHOOK_SECRET
    .\scripts\deploy_dev.ps1 -ListSecrets                  # names only
    ```
+   - **`-GenerateSecret`** (JWT_SECRET and FIELD_ENCRYPTION_KEY only) makes the value with a cryptographically secure random generator and sends it straight to wrangler on stdin. It prints only "Generated and uploaded NAME (N chars)". The value is never shown, never on the command line and never on the clipboard. Do not generate these with an online tool or a script that prints them, and do not copy and paste them: anything that passes through the clipboard can be read by other programs and stays in clipboard history.
+     - JWT_SECRET: 48 random bytes, url-safe base64 without padding (64 chars). Replacing it is harmless: it only logs everyone out.
+     - FIELD_ENCRYPTION_KEY: a Fernet key, as the app requires (`app/core/encryption.py` passes it to `Fernet(...)`): 32 random bytes, url-safe base64 with padding (44 chars). The script first checks with `wrangler secret list` whether it already exists, and refuses if it does. Replacing it makes every value encrypted with the old key (firms' payment-gateway secrets) unreadable. Only if you accept that, run it again with `-ReplaceExisting`.
+     - Nobody ever sees these values. That is fine: dev never needs them outside the worker, and each is simply generated again if needed.
+   - Secrets are sent to wrangler as exact bytes. The script does not use PowerShell's `value | npx ...`, which adds a line break that wrangler would store as part of the secret.
    - Optional: FRONTEND_URL, FRONTEND_RESET_URL and GOOGLE_* for dev.
    - Do not set these as secrets: PUBLIC_BASE_URL, CORS_ORIGINS, EXPOSE_RESET_TOKEN, ENABLE_DOCS, WHATSAPP_ENABLED and PUSH_NOTIFICATIONS_ENABLED. They are plain vars in `wrangler.dev.jsonc`.
 

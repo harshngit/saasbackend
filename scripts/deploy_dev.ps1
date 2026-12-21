@@ -16,6 +16,12 @@
 #   .\scripts\deploy_dev.ps1 -Check                 all guards + "wrangler deploy --dry-run" (nothing uploaded)
 #   .\scripts\deploy_dev.ps1 -Secret DATABASE_URL   set one dev secret (value typed at a hidden prompt;
 #                                                   for DATABASE_URL, $env:DEV_DB_USERNAME must be set)
+#   .\scripts\deploy_dev.ps1 -GenerateSecret JWT_SECRET
+#   .\scripts\deploy_dev.ps1 -GenerateSecret FIELD_ENCRYPTION_KEY [-ReplaceExisting]
+#                                                   generate a random value and upload it; it is never
+#                                                   shown, never on the clipboard or the command line.
+#                                                   FIELD_ENCRYPTION_KEY is refused if it already exists,
+#                                                   unless -ReplaceExisting (old encrypted data is lost)
 #   .\scripts\deploy_dev.ps1 -ListSecrets           names of the dev worker's secrets
 #   .\scripts\deploy_dev.ps1 -Deploy                deploy the committed code of branch "dev", then wait for /health
 #   .\scripts\deploy_dev.ps1 -Deploy -AllowDirty    same, with uncommitted changes (tagged "-dirty")
@@ -31,6 +37,8 @@ param(
     [switch]$ListSecrets,
     [switch]$Health,
     [string]$Secret,
+    [string]$GenerateSecret,
+    [switch]$ReplaceExisting,
     [int]$HealthTimeoutSec = 300
 )
 # Guards use throw (always stops). Not $ErrorActionPreference = "Stop" globally: PowerShell
@@ -66,6 +74,8 @@ $AllowedSecrets = @(
     "CLIENT_IP_HEADER", "LOG_LEVEL"
 )
 $ForbiddenSecretPrefixes = @("MSG91_", "FIREBASE_", "WHATSAPP_", "PUSH_")
+# Secrets -GenerateSecret may create. Formats: see New-DevSecretValue.
+$GeneratableSecrets = @("JWT_SECRET", "FIELD_ENCRYPTION_KEY")
 # Names that must not appear anywhere in the parsed wrangler.dev.jsonc (vars, bindings, ...).
 $ForbiddenConfigPrefixes = @("MSG91_", "FIREBASE_", "WHATSAPP_")
 $AllowedConfigNames = @("WHATSAPP_ENABLED")
@@ -244,6 +254,82 @@ function Get-DevDatabaseUrlProblem([string]$Url, [string]$DevUsername) {
     return $null
 }
 
+function New-SecureRandomBytes([int]$Count) {
+    # Cryptographically secure RNG (Windows PowerShell 5.1 and PowerShell 7).
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $bytes = New-Object byte[] $Count
+        $rng.GetBytes($bytes)
+        return , $bytes
+    } finally { $rng.Dispose() }
+}
+
+function ConvertTo-UrlSafeBase64([byte[]]$Bytes, [bool]$Padding) {
+    $s = [Convert]::ToBase64String($Bytes).Replace('+', '-').Replace('/', '_')
+    if (-not $Padding) { $s = $s.TrimEnd('=') }
+    return $s
+}
+
+function New-DevSecretValue([string]$Name) {
+    # JWT_SECRET: 48 random bytes, url-safe base64 without padding (64 chars); used as the
+    #   HS256 key (app/core/security.py).
+    # FIELD_ENCRYPTION_KEY: a Fernet key, exactly as cryptography's Fernet.generate_key() makes
+    #   it: 32 random bytes, url-safe base64 WITH padding (44 chars). The app passes it to
+    #   Fernet(...) (app/core/encryption.py), which needs exactly that.
+    switch -CaseSensitive ($Name) {
+        "JWT_SECRET" { $n = 48; $pad = $false; $len = 64 }
+        "FIELD_ENCRYPTION_KEY" { $n = 32; $pad = $true; $len = 44 }
+        default { throw "'$Name' cannot be generated. Allowed: $($GeneratableSecrets -join ', ')." }
+    }
+    $bytes = New-SecureRandomBytes $n
+    try { $value = ConvertTo-UrlSafeBase64 $bytes $pad } finally { [Array]::Clear($bytes, 0, $bytes.Length) }
+    if ($value.Length -ne $len -or $value -cnotmatch '^[A-Za-z0-9_-]+=*$') { throw "Generated $Name has the wrong format. Nothing was set." }
+    return $value
+}
+
+function Invoke-WithStdin([string]$CommandLine, [string]$Value) {
+    # Runs $CommandLine (through cmd.exe, so npx.cmd works) and writes EXACTLY the bytes of
+    # $Value to its stdin: no newline, no BOM. "$Value | npx ..." would add CR LF, and
+    # "wrangler secret put" stores stdin as is, so the newline would become part of the
+    # secret. Returns the exit code. The value never appears on the command line or screen.
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Value)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $env:ComSpec
+    $psi.Arguments = "/d /s /c `"$CommandLine`""
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.WorkingDirectory = (Get-Location).Path
+    # .NET Framework writes Console.InputEncoding's BOM into a redirected stdin. Use UTF-8
+    # without BOM while the process starts, then restore.
+    $oldEncoding = $null
+    try { $oldEncoding = [Console]::InputEncoding; [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { $oldEncoding = $null }
+    try { $p = [System.Diagnostics.Process]::Start($psi) }
+    finally { if ($oldEncoding) { try { [Console]::InputEncoding = $oldEncoding } catch { } } }
+    try {
+        $stream = $p.StandardInput.BaseStream
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush()
+        $p.StandardInput.Close()
+        $p.WaitForExit()
+        return $p.ExitCode
+    } finally {
+        [Array]::Clear($bytes, 0, $bytes.Length)
+        $p.Dispose()
+    }
+}
+
+function Send-DevSecret([string]$Name, [string]$Value) {
+    # $Name is always from $AllowedSecrets, so it is safe on the command line.
+    return Invoke-WithStdin "npx wrangler secret put $Name -c $Config" $Value
+}
+
+function Test-DevSecretExists([string]$Name) {
+    # Names only; wrangler never lists values. Throws if the list cannot be read.
+    $list = (& npx wrangler secret list -c $Config) | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "wrangler secret list failed (exit $LASTEXITCODE), so it is unknown whether $Name exists. Nothing was set." }
+    return ($list -cmatch "(?<![A-Za-z0-9_])$([regex]::Escape($Name))(?![A-Za-z0-9_])")
+}
+
 function Assert-DevSecretValue([string]$Name, [string]$Value) {
     # Never print $Value. Refuse values that look like production.
     if (-not $Value) { throw "Empty value. Nothing was set." }
@@ -269,8 +355,9 @@ function Assert-DevSecretValue([string]$Name, [string]$Value) {
 }
 
 # ---- Modes --------------------------------------------------------------------------------
-$modes = @($Check, $Deploy, $ListSecrets, $Health, [bool]$Secret) | Where-Object { $_ }
-if (@($modes).Count -ne 1) { Write-Host "Use exactly one of: -Check, -Secret NAME, -ListSecrets, -Deploy, -Health."; exit 1 }
+$modes = @($Check, $Deploy, $ListSecrets, $Health, [bool]$Secret, [bool]$GenerateSecret) | Where-Object { $_ }
+if (@($modes).Count -ne 1) { Write-Host "Use exactly one of: -Check, -Secret NAME, -GenerateSecret NAME, -ListSecrets, -Deploy, -Health."; exit 1 }
+if ($ReplaceExisting -and $GenerateSecret -cne "FIELD_ENCRYPTION_KEY") { Write-Host "-ReplaceExisting is only for -GenerateSecret FIELD_ENCRYPTION_KEY."; exit 1 }
 
 if ($Health) { Test-DevHealth; exit 0 }   # plain HTTPS GETs to the dev URL; no wrangler
 
@@ -288,8 +375,34 @@ if ($Secret) {
     # Checked before the prompt, so the URL is not typed in vain.
     if ($Secret -ceq "DATABASE_URL") { [void](Get-DevDbUsername) }
 }
+if ($GenerateSecret) {
+    if ($GeneratableSecrets -cnotcontains $GenerateSecret) { throw "-GenerateSecret only accepts: $($GeneratableSecrets -join ', '). Stopping." }
+    if ($AllowedSecrets -cnotcontains $GenerateSecret) { throw "'$GenerateSecret' is not an allowed dev secret. Stopping." }
+    if (Has-Property $cfg.vars $GenerateSecret) { throw "'$GenerateSecret' is a plain var in $Config; remove it there first. Stopping." }
+}
 
 Confirm-DevTarget $cfg
+
+if ($GenerateSecret) {
+    if ($GenerateSecret -ceq "FIELD_ENCRYPTION_KEY") {
+        Write-Host "Checking whether FIELD_ENCRYPTION_KEY already exists (npx wrangler secret list -c $Config) ..."
+        if (Test-DevSecretExists "FIELD_ENCRYPTION_KEY") {
+            if (-not $ReplaceExisting) {
+                throw "FIELD_ENCRYPTION_KEY already exists on $DevWorker. Replacing it makes everything encrypted with the old key unreadable. Nothing was set. Pass -ReplaceExisting only if you accept that."
+            }
+            Write-Host "FIELD_ENCRYPTION_KEY exists and -ReplaceExisting was given: data encrypted with the old key will be unreadable."
+        }
+    }
+    # JWT_SECRET may be replaced freely: it only logs everyone out.
+    $value = New-DevSecretValue $GenerateSecret
+    try {
+        $chars = $value.Length
+        $code = Send-DevSecret $GenerateSecret $value
+    } finally { $value = $null }
+    if ($code -ne 0) { Write-Host "FAILED: wrangler secret put $GenerateSecret exited with $code. The generated value was discarded."; exit $code }
+    Write-Host "Generated and uploaded $GenerateSecret ($chars chars)"
+    exit 0
+}
 
 if ($Secret) {
     $secure = Read-Host "Value for $Secret on $DevWorker (hidden)" -AsSecureString
@@ -297,9 +410,9 @@ if ($Secret) {
     try {
         $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
         Assert-DevSecretValue $Secret $plain
-        # Sent to wrangler on stdin, so it never appears on the command line or the screen.
-        $plain | & npx wrangler secret put $Secret -c $Config
-        $code = $LASTEXITCODE
+        # Sent to wrangler on stdin (exact bytes, no added newline), so it never appears on
+        # the command line or the screen.
+        $code = Send-DevSecret $Secret $plain
     } finally {
         $plain = $null
         [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
