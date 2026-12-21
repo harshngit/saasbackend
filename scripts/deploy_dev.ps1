@@ -14,7 +14,8 @@
 # cannot be pointed at the root wrangler.jsonc (production).
 #
 #   .\scripts\deploy_dev.ps1 -Check                 all guards + "wrangler deploy --dry-run" (nothing uploaded)
-#   .\scripts\deploy_dev.ps1 -Secret DATABASE_URL   set one dev secret (value typed at a hidden prompt)
+#   .\scripts\deploy_dev.ps1 -Secret DATABASE_URL   set one dev secret (value typed at a hidden prompt;
+#                                                   for DATABASE_URL, $env:DEV_DB_USERNAME must be set)
 #   .\scripts\deploy_dev.ps1 -ListSecrets           names of the dev worker's secrets
 #   .\scripts\deploy_dev.ps1 -Deploy                deploy the committed code of branch "dev", then wait for /health
 #   .\scripts\deploy_dev.ps1 -Deploy -AllowDirty    same, with uncommitted changes (tagged "-dirty")
@@ -43,8 +44,10 @@ $DevUrl = "https://crm-saas-backend-dev.bsmart.workers.dev"
 $DevBranch = "dev"
 $Config = "wrangler.dev.jsonc"
 $ProtectedWorkers = @("crm-saas-backend", "bsmart-backend", "bsmart-backend-dev")
-# A dev DATABASE_URL must contain at least one of these (dev role, dev database name).
-$DevDbMarkers = @("crm_dev", "crm-saas-dev")
+# A dev DATABASE_URL's username must equal $env:DEV_DB_USERNAME exactly (set in the shell;
+# not secret, but kept out of the repo). Same rule as scripts/dev_db_guard.py.
+$DevDbSchemes = @("postgresql", "postgres")
+$SetDevDbUsernameHelp = 'In PowerShell: $env:DEV_DB_USERNAME = "<role username from PlanetScale Settings > Roles>"'
 $DevBucket = "crm-saas-dev-files"
 # Hosts of the production web app / API: a dev secret must never point at them.
 $ProdHosts = @("crm-saas.asynk.in", "api.asynk.in", "crm-saas-backend.bsmart.workers.dev")
@@ -215,6 +218,32 @@ function Test-DevHealth {
     }
 }
 
+function Get-DevDbUsername {
+    $u = [string]$env:DEV_DB_USERNAME
+    if (-not $u.Trim()) { throw "DEV_DB_USERNAME is not set in this shell (or is empty). $SetDevDbUsernameHelp" }
+    return $u.Trim()
+}
+
+function Get-DevDatabaseUrlProblem([string]$Url, [string]$DevUsername) {
+    # Returns $null if $Url is the dev database, else a message holding no part of the URL.
+    # Parsed like Python's urlsplit: authority = text after "scheme://" up to the first / ? #;
+    # userinfo = authority up to its LAST "@"; username = userinfo up to its first ":".
+    $m = [regex]::Match($Url.Trim(), '^(?<scheme>[A-Za-z][A-Za-z0-9+.\-]*)://(?<authority>[^/?#]*)')
+    if (-not $m.Success) { return "DATABASE_URL must start with postgresql:// or postgres://." }
+    if ($DevDbSchemes -cnotcontains $m.Groups['scheme'].Value.ToLowerInvariant()) {
+        return "DATABASE_URL must start with postgresql:// or postgres://."
+    }
+    $authority = $m.Groups['authority'].Value
+    $at = $authority.LastIndexOf('@')
+    if ($at -lt 0) { return "DATABASE_URL has no username." }
+    $userinfo = $authority.Substring(0, $at)
+    $colon = $userinfo.IndexOf(':')
+    $rawUser = if ($colon -ge 0) { $userinfo.Substring(0, $colon) } else { $userinfo }
+    try { $user = [System.Uri]::UnescapeDataString($rawUser) } catch { return "DATABASE_URL's username could not be decoded." }
+    if ($user -cne $DevUsername) { return "DATABASE_URL's username does not match DEV_DB_USERNAME." }
+    return $null
+}
+
 function Assert-DevSecretValue([string]$Name, [string]$Value) {
     # Never print $Value. Refuse values that look like production.
     if (-not $Value) { throw "Empty value. Nothing was set." }
@@ -226,9 +255,9 @@ function Assert-DevSecretValue([string]$Name, [string]$Value) {
     switch ($Name) {
         "DATABASE_URL" {
             # Same rule as scripts/dev_db_guard.py ("crm_backend" was refused above for every value).
-            $matched = @($DevDbMarkers | Where-Object { $Value.Contains($_) })
-            if ($matched.Count -eq 0) { throw "DATABASE_URL contains neither the dev role 'crm_dev' nor the dev database name 'crm-saas-dev'. Nothing was set." }
-            Write-Host "DATABASE_URL accepted as dev. Marker(s) matched: $($matched -join ', ')"
+            $problem = Get-DevDatabaseUrlProblem $Value (Get-DevDbUsername)
+            if ($problem) { throw "$problem Nothing was set." }
+            Write-Host "DATABASE_URL accepted: username matches DEV_DB_USERNAME."
         }
         "RAZORPAY_KEY_ID" {
             if (-not $Value.StartsWith("rzp_test_")) { throw "RAZORPAY_KEY_ID must be a TEST key (rzp_test_...). Nothing was set." }
@@ -256,6 +285,8 @@ if ($Secret) {
     }
     if ($AllowedSecrets -cnotcontains $Secret) { throw "'$Secret' is not an allowed dev secret. Allowed: $($AllowedSecrets -join ', ')." }
     if (Has-Property $cfg.vars $Secret) { throw "'$Secret' is a plain var in $Config; change it there, not as a secret. Stopping." }
+    # Checked before the prompt, so the URL is not typed in vain.
+    if ($Secret -ceq "DATABASE_URL") { [void](Get-DevDbUsername) }
 }
 
 Confirm-DevTarget $cfg

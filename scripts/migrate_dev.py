@@ -1,13 +1,14 @@
 """Build or update the schema of the DEV database: `alembic upgrade head`, behind the dev
 database guard.
 
+    $env:DEV_DB_USERNAME = "<role username from PlanetScale Settings > Roles>"
     $env:DATABASE_URL = "<dev database URL>"          # typed in your shell, never committed
     python scripts/migrate_dev.py
 
-Refuses unless DATABASE_URL (from the shell, not .env) does not contain "crm_backend"
-(production) and contains the dev role "crm_dev" or the dev database name "crm-saas-dev";
-you must type DEV to continue. Only the matched marker is printed, never the URL. Use this
-instead of running `python -m alembic upgrade head` by hand for dev.
+Refuses (scripts/dev_db_guard.py) unless DATABASE_URL comes from the shell (not .env), is a
+postgresql:// or postgres:// URL whose username is exactly DEV_DB_USERNAME, and does not
+contain "crm_backend"; you must type DEV to continue. Nothing from the URL is printed. Use
+this instead of running `python -m alembic upgrade head` by hand for dev.
 """
 import os
 import subprocess

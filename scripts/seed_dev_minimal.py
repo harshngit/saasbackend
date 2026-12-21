@@ -3,6 +3,7 @@
 
 Run once, after scripts/migrate_dev.py has created the schema on the dev database:
 
+    $env:DEV_DB_USERNAME = "<role username from PlanetScale Settings > Roles>"
     $env:DATABASE_URL = "<dev database URL>"          # typed in your shell, never committed
     $env:SUPER_ADMIN_EMAIL = "<email>"
     $env:SUPER_ADMIN_PASSWORD = "<password>"
@@ -11,9 +12,9 @@ Run once, after scripts/migrate_dev.py has created the schema on the dev databas
 
 Two guards:
   1. scripts/dev_db_guard.py: DATABASE_URL must be set in the shell (no .env fallback),
-     must not contain "crm_backend" (production), and must contain the dev role "crm_dev"
-     or the dev database name "crm-saas-dev". Only the matched marker is printed, never
-     the URL. You must type DEV to continue.
+     must be a postgresql:// or postgres:// URL whose username is exactly DEV_DB_USERNAME,
+     and must not contain "crm_backend". Nothing from the URL is printed. You must type
+     DEV to continue.
   2. The database must be empty of firms.
 Safe to run twice (plans and the Super Admin are only added when missing).
 """
