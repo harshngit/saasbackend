@@ -52,6 +52,8 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     # Google OAuth subject identifier (sub claim). Nullable for password-only users.
     google_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    # Sign in with Apple subject identifier (sub claim). Nullable; one Apple ID = one user.
+    apple_sub: Mapped[str | None] = mapped_column(String(255), nullable=True, unique=True, index=True)
 
     # Top-level role for routing/access control (super_admin / admin / staff).
     system_role: Mapped[str | None] = mapped_column(String(20), nullable=True, index=True)

@@ -135,16 +135,22 @@ def consume_exchange_ticket(db: Session, code: str) -> User | None:
     return db.get(User, ticket.user_id)
 
 
-def create_registration_ticket(db: Session, *, google_sub: str, google_email: str, google_name: str | None) -> str:
+def create_registration_ticket(
+    db: Session, *, google_sub: str, google_email: str, google_name: str | None, provider: str = "google"
+) -> str:
     """Generate a 30-minute, single-use registration ticket for a verified Google
     identity that has no matching CRM user yet. Only a SHA-256 hash is stored —
-    the raw code is returned once, to the client, and never persisted."""
+    the raw code is returned once, to the client, and never persisted.
+
+    provider="apple" (POST /auth/apple): google_sub / google_email / google_name then
+    hold the verified Apple sub, email and name, and completion links users.apple_sub."""
     raw_ticket = secrets.token_urlsafe(32)
     ticket = OAuthRegistrationTicket(
         ticket_hash=_hash_token(raw_ticket),
         google_sub=google_sub,
         google_email=google_email,
         google_name=google_name,
+        provider=provider,
         expires_at=datetime.now(timezone.utc) + REGISTRATION_TICKET_TTL,
         used=False,
     )
@@ -208,6 +214,7 @@ def register_organization(
     financial_year: str | None = None,
     logo_url: str | None = None,
     google_id: str | None = None,
+    apple_sub: str | None = None,
 ) -> User:
     """Create a new Organization + its owner Admin, start the 7-day trial, and
     seed the firm's default roles. The single place both password
@@ -254,6 +261,7 @@ def register_organization(
         role=UserRole.ADMIN,
         system_role="admin",
         google_id=google_id,
+        apple_sub=apple_sub,
     )
     db.add(admin)
     try:
@@ -263,6 +271,8 @@ def register_organization(
         db.rollback()
         if is_duplicate_email_error(exc):
             raise RegistrationError("Email already registered") from None
+        if apple_sub and "apple_sub" in str(getattr(exc, "orig", exc)).lower():
+            raise RegistrationError("This Apple ID is already linked to an account") from None
         raise
     db.refresh(admin)
 

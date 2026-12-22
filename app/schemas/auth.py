@@ -67,6 +67,23 @@ class GoogleAuthRequest(BaseModel):
     credential: str = Field(min_length=1, description="Google OAuth2 ID token from Google Sign-In")
 
 
+class AppleAuthRequest(BaseModel):
+    """Payload for POST /auth/apple (Sign in with Apple, native iOS flow).
+
+    `identity_token` is Apple's JWT; `nonce` is the RAW nonce the app generated (Apple
+    received its SHA-256 hex). Apple sends `email` / `first_name` / `last_name` to the app
+    only on the user's FIRST Apple sign-in: the name is used once, to prefill registration.
+    The account's email always comes from the verified token, never from `email` here.
+    """
+
+    identity_token: str = Field(min_length=1, max_length=8192)
+    nonce: str = Field(min_length=1, max_length=512)
+    authorization_code: str | None = Field(default=None, max_length=2048)
+    email: str | None = Field(default=None, max_length=255)
+    first_name: str | None = Field(default=None, max_length=100)
+    last_name: str | None = Field(default=None, max_length=100)
+
+
 class ExchangeTicketRequest(BaseModel):
     """Payload for POST /auth/exchange containing the short-lived single-use exchange ticket."""
 
