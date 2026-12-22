@@ -22,6 +22,9 @@
 #                                                   shown, never on the clipboard or the command line.
 #                                                   FIELD_ENCRYPTION_KEY is refused if it already exists,
 #                                                   unless -ReplaceExisting (old encrypted data is lost)
+#   .\scripts\deploy_dev.ps1 -DeleteSecret RAZORPAY_WEBHOOK_SECRET
+#                                                   delete one dev secret (allowlist: webhook secret only);
+#                                                   after DEV you type the secret's name again to confirm
 #   .\scripts\deploy_dev.ps1 -ListSecrets           names of the dev worker's secrets
 #   .\scripts\deploy_dev.ps1 -Deploy                deploy the committed code of branch "dev", then wait for /health
 #   .\scripts\deploy_dev.ps1 -Deploy -AllowDirty    same, with uncommitted changes (tagged "-dirty")
@@ -38,6 +41,7 @@ param(
     [switch]$Health,
     [string]$Secret,
     [string]$GenerateSecret,
+    [string]$DeleteSecret,
     [switch]$ReplaceExisting,
     [int]$HealthTimeoutSec = 300
 )
@@ -76,6 +80,9 @@ $AllowedSecrets = @(
 $ForbiddenSecretPrefixes = @("MSG91_", "FIREBASE_", "WHATSAPP_", "PUSH_")
 # Secrets -GenerateSecret may create. Formats: see New-DevSecretValue.
 $GeneratableSecrets = @("JWT_SECRET", "FIELD_ENCRYPTION_KEY")
+# Secrets -DeleteSecret may remove. Deliberately tiny: deleting DATABASE_URL, JWT_SECRET,
+# FIELD_ENCRYPTION_KEY or R2_* would break dev or lose encrypted data.
+$DeletableSecrets = @("RAZORPAY_WEBHOOK_SECRET")
 # Names that must not appear anywhere in the parsed wrangler.dev.jsonc (vars, bindings, ...).
 $ForbiddenConfigPrefixes = @("MSG91_", "FIREBASE_", "WHATSAPP_")
 $AllowedConfigNames = @("WHATSAPP_ENABLED")
@@ -392,8 +399,8 @@ function Assert-DevSecretValue([string]$Name, [string]$Value) {
 }
 
 # ---- Modes --------------------------------------------------------------------------------
-$modes = @($Check, $Deploy, $ListSecrets, $Health, [bool]$Secret, [bool]$GenerateSecret) | Where-Object { $_ }
-if (@($modes).Count -ne 1) { Write-Host "Use exactly one of: -Check, -Secret NAME, -GenerateSecret NAME, -ListSecrets, -Deploy, -Health."; exit 1 }
+$modes = @($Check, $Deploy, $ListSecrets, $Health, [bool]$Secret, [bool]$GenerateSecret, [bool]$DeleteSecret) | Where-Object { $_ }
+if (@($modes).Count -ne 1) { Write-Host "Use exactly one of: -Check, -Secret NAME, -GenerateSecret NAME, -DeleteSecret NAME, -ListSecrets, -Deploy, -Health."; exit 1 }
 if ($ReplaceExisting -and $GenerateSecret -cne "FIELD_ENCRYPTION_KEY") { Write-Host "-ReplaceExisting is only for -GenerateSecret FIELD_ENCRYPTION_KEY."; exit 1 }
 
 if ($Health) { Test-DevHealth; exit 0 }   # plain HTTPS GETs to the dev URL; no wrangler
@@ -417,8 +424,28 @@ if ($GenerateSecret) {
     if ($AllowedSecrets -cnotcontains $GenerateSecret) { throw "'$GenerateSecret' is not an allowed dev secret. Stopping." }
     if (Has-Property $cfg.vars $GenerateSecret) { throw "'$GenerateSecret' is a plain var in $Config; remove it there first. Stopping." }
 }
+if ($DeleteSecret) {
+    # Name check first, before any login check or prompt.
+    if ($DeletableSecrets -cnotcontains $DeleteSecret) { throw "-DeleteSecret only accepts: $($DeletableSecrets -join ', '). '$DeleteSecret' is refused. Stopping." }
+}
 
 Confirm-DevTarget $cfg
+
+if ($DeleteSecret) {
+    Write-Host "Checking whether $DeleteSecret exists (npx wrangler secret list -c $Config) ..."
+    if (-not (Test-DevSecretExists $DeleteSecret)) { Write-Host "$DeleteSecret is not set on $DevWorker. Nothing to delete."; exit 0 }
+    # wrangler's own prompt defaults to YES (Enter deletes), so ask here instead, explicitly.
+    $answer = Read-Host "Delete $DeleteSecret from $DevWorker? Type the secret name to confirm"
+    if ($answer -cne $DeleteSecret) { throw "Stopped: you did not type $DeleteSecret. Nothing was deleted." }
+    # wrangler has no --force flag. With stdin a pipe (not a terminal) it does not prompt and
+    # uses its non-interactive answer "yes"; the confirmation above is the real one. Nothing
+    # secret is sent: stdin is empty.
+    $npx = Resolve-AppPath "npx.cmd"
+    $code = Invoke-WithStdin $npx "wrangler secret delete $DeleteSecret -c $Config" ""
+    if ($code -ne 0) { Write-Host "FAILED: wrangler secret delete $DeleteSecret exited with $code."; exit $code }
+    Write-Host "Deleted $DeleteSecret from $DevWorker. Check with: .\scripts\deploy_dev.ps1 -ListSecrets"
+    exit 0
+}
 
 if ($GenerateSecret) {
     if ($GenerateSecret -ceq "FIELD_ENCRYPTION_KEY") {

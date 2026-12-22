@@ -66,6 +66,7 @@ $env:DEV_DB_USERNAME = "<role username from PlanetScale Settings > Roles>"
    .\scripts\deploy_dev.ps1 -Secret RAZORPAY_KEY_SECRET
    .\scripts\deploy_dev.ps1 -Secret RAZORPAY_WEBHOOK_SECRET
    .\scripts\deploy_dev.ps1 -ListSecrets                  # names only
+   .\scripts\deploy_dev.ps1 -DeleteSecret RAZORPAY_WEBHOOK_SECRET  # only if needed: removes it (only this name is allowed); type DEV, then the name
    ```
    - **`-GenerateSecret`** (JWT_SECRET and FIELD_ENCRYPTION_KEY only) makes the value with a cryptographically secure random generator and sends it straight to wrangler on stdin. It prints only "Generated and uploaded NAME (N chars)". The value is never shown, never on the command line and never on the clipboard. Do not generate these with an online tool or a script that prints them, and do not copy and paste them: anything that passes through the clipboard can be read by other programs and stays in clipboard history.
      - JWT_SECRET: 48 random bytes, url-safe base64 without padding (64 chars). Replacing it is harmless: it only logs everyone out.
