@@ -7,7 +7,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy import func, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -17,6 +17,7 @@ from app.core.files import MAX_IMAGE_BYTES, delete_replaced_file, save_upload
 from app.core.security import REFRESH_TOKEN, create_access_token, decode_token, hash_password, verify_password
 from app.models import User
 from app.schemas.auth import (
+    AppleAuthRequest,
     AuthResponse,
     ChangePasswordRequest,
     ExchangeTicketRequest,
@@ -45,6 +46,7 @@ from app.schemas.user import UserOut
 from app.core.phone import normalize_indian_mobile
 from app.services import (
     activity_service,
+    apple_auth_service,
     auth_service,
     google_auth_service,
     org_service,
@@ -56,6 +58,7 @@ from app.services import (
 )
 from app.services import email_service
 from app.services.email_service import send_password_reset
+from app.services.apple_auth_service import AppleAuthError
 from app.services.google_auth_service import GoogleAuthError
 from app.services.otp_service import OtpError
 
@@ -371,6 +374,8 @@ def google_complete_registration(
             detail="Invalid, expired, or already used registration code",
         )
 
+    # A ticket from POST /auth/apple carries the Apple sub: link apple_sub, never google_id.
+    from_apple = (ticket.provider or "google") == "apple"
     try:
         admin = auth_service.register_organization(
             db,
@@ -385,7 +390,8 @@ def google_complete_registration(
             phone=payload.phone,
             financial_year=payload.financial_year,
             logo_url=payload.logo_url,
-            google_id=ticket.google_sub,
+            google_id=None if from_apple else ticket.google_sub,
+            apple_sub=ticket.google_sub if from_apple else None,
         )
     except auth_service.RegistrationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
@@ -452,6 +458,86 @@ def google_sign_in(
     tokens = auth_service.issue_tokens(db, user)
     return auth_service.build_auth_response(user, tokens)
 
+
+def _apple_conflict(error: str, message: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": error, "message": message})
+
+
+@router.post("/apple", response_model=AuthResponse | GoogleRegistrationRequired)
+def apple_sign_in(
+    payload: AppleAuthRequest, db: Session = Depends(get_db)
+) -> AuthResponse | GoogleRegistrationRequired:
+    """Sign in with Apple (native iOS). Mirrors POST /auth/google.
+
+    The identity token is verified against Apple's keys (signature, issuer, audience =
+    APPLE_BUNDLE_ID, expiry, nonce = SHA-256 hex of the raw nonce sent here). Then:
+    - a user already linked to this Apple `sub` is logged in;
+    - else a user whose email equals the token's VERIFIED email (any casing) gets
+      `apple_sub` linked and is logged in, unless already linked to another Apple ID (409);
+    - else the same `registration_required` answer as /auth/google, with a code for
+      POST /auth/google/complete-registration (which then links apple_sub).
+    The account email always comes from the token; the request's email/name fields are
+    never used to match or change an account (the name only prefills registration, and
+    Apple sends it on the first sign-in only).
+    """
+    try:
+        apple = apple_auth_service.verify_identity_token(payload.identity_token, payload.nonce)
+    except AppleAuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+    apple_sub = apple["sub"]
+    user = db.query(User).filter(User.apple_sub == apple_sub).first()
+
+    if user is None and apple["email"] and apple["email_verified"]:
+        matches = db.query(User).filter(func.lower(User.email) == apple["email"]).limit(2).all()
+        if len(matches) > 1:
+            raise _apple_conflict(
+                "apple_account_ambiguous",
+                "More than one account uses this email. Sign in with your password or contact your administrator.",
+            )
+        if matches:
+            candidate = matches[0]
+            if candidate.apple_sub is not None and candidate.apple_sub != apple_sub:
+                raise _apple_conflict(
+                    "apple_identity_conflict", "This account is already linked to a different Apple ID."
+                )
+            if not candidate.is_active:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
+            candidate.apple_sub = apple_sub
+            try:
+                db.commit()
+            except IntegrityError:
+                # Another request linked this Apple ID to a different user first.
+                db.rollback()
+                raise _apple_conflict(
+                    "apple_identity_conflict", "This Apple ID is already linked to a different account."
+                ) from None
+            db.refresh(candidate)
+            user = candidate
+
+    if user is None:
+        if not apple["email"] or not apple["email_verified"]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "apple_email_required",
+                    "message": "Apple did not share a verified email address, so no account can be created. "
+                               "Sign in with your email and password instead.",
+                },
+            )
+        name = " ".join(p.strip() for p in (payload.first_name, payload.last_name) if p and p.strip()) or None
+        registration_code = auth_service.create_registration_ticket(
+            db, google_sub=apple_sub, google_email=apple["email"], google_name=name, provider="apple"
+        )
+        return GoogleRegistrationRequired(registration_code=registration_code)
+
+    if not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
+
+    org_service.apply_trial_expiry(db, user.organization)
+
+    tokens = auth_service.issue_tokens(db, user)
+    return auth_service.build_auth_response(user, tokens)
 
 
 @router.post("/refresh", response_model=TokenPair)
