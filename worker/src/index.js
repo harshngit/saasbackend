@@ -64,6 +64,9 @@ const ENV_KEYS = [
   "LOG_LEVEL",
   "PERF_LOG",
   "RUN_STARTUP_MIGRATIONS",
+  // Alembic: SET LOCAL timeouts for the startup migration (optional, defaults 5s / 60s)
+  "MIGRATION_LOCK_TIMEOUT",
+  "MIGRATION_STATEMENT_TIMEOUT",
   "DB_POOL_PRE_PING",
   "DB_IDLE_PING_SECONDS",
   "DB_POOL_SIZE",
