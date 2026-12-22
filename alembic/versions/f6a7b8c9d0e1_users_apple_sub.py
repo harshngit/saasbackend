@@ -58,6 +58,8 @@ def _invalid_on_postgres(name: str) -> bool:
 
 
 def upgrade() -> None:
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute("SET LOCAL lock_timeout = '5s'")
     postgres = op.get_bind().dialect.name == "postgresql"
 
     if "apple_sub" not in _columns(_USERS):
@@ -79,6 +81,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute("SET LOCAL lock_timeout = '5s'")
     postgres = op.get_bind().dialect.name == "postgresql"
     if _INDEX in _indexes(_USERS):
         if postgres:
