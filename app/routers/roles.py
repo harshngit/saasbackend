@@ -76,14 +76,31 @@ def create_role(
     if role_service.name_taken(db, admin.organization_id, payload.name):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A role with this name already exists")
 
+    workspace, data_scope, permissions = payload.workspace, payload.data_scope, payload.permissions
+    if payload.reference_role_id:
+        # "Create from an existing role": start from that role's current setup. What the
+        # body sends explicitly still wins; the new role is independent afterwards.
+        reference = role_service.get_role_in_org(db, admin.organization_id, payload.reference_role_id)
+        if reference is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="reference_role_id is not a role in your firm",
+            )
+        if not normalize_permissions(permissions):
+            permissions = dict(reference.permissions or {})
+        if "workspace" not in payload.model_fields_set:
+            workspace = reference.workspace
+        if "data_scope" not in payload.model_fields_set and reference.data_scope:
+            data_scope = reference.data_scope
+
     role = Role(
         organization_id=admin.organization_id,
         name=payload.name,
-        workspace=payload.workspace,
+        workspace=workspace,
         description=payload.description,
-        data_scope=payload.data_scope,
+        data_scope=data_scope,
         is_default=False,
-        permissions=normalize_permissions(payload.permissions),
+        permissions=normalize_permissions(permissions),
     )
     db.add(role)
     db.commit()

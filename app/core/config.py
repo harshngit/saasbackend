@@ -138,6 +138,10 @@ class Settings(BaseSettings):
     google_redirect_uri: str = "http://localhost:8000/auth/google/callback"
     frontend_url: str = "http://localhost:5173"
 
+    # --- Sign in with Apple (POST /auth/apple) ---
+    # The `aud` an Apple identity token must carry: the iOS app's bundle ID.
+    apple_bundle_id: str = "com.beassuite.app"
+
     # --- Password reset ---
     reset_token_expire_minutes: int = 30
     # Front-end page that receives the ?token=... link from the reset email.

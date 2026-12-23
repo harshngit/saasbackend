@@ -67,6 +67,15 @@ class RoleCreate(BaseModel):
     description: str | None = Field(default=None, max_length=500)
     data_scope: DataScope = Field(default="all", description=_SCOPE_HELP)
     permissions: PermissionMatrix = Field(default_factory=dict)
+    reference_role_id: str | None = Field(
+        default=None,
+        description=(
+            "Optional: one of the firm's roles (GET /roles) to start from, e.g. the default "
+            "Sales Officer / Delivery Partner / Accountant. When `permissions` is empty or "
+            "omitted, that role's current permissions are copied; `workspace` and "
+            "`data_scope` are copied too when not sent. Nothing links the two roles afterwards."
+        ),
+    )
 
     @field_validator("name")
     @classmethod

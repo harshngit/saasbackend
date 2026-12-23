@@ -34,6 +34,10 @@ class OAuthRegistrationTicket(Base):
     google_sub: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     google_email: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     google_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Which provider verified the identity: "google" or "apple". For "apple" the
+    # google_sub / google_email / google_name columns hold the Apple sub, email and name,
+    # and completing registration sets users.apple_sub instead of users.google_id.
+    provider: Mapped[str] = mapped_column(String(20), nullable=False, default="google", server_default="google")
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     used: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
