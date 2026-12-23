@@ -40,12 +40,12 @@
     "EXPOSE_RESET_TOKEN": "true",
     "BUILD_TAG": "dev",
     "PUBLIC_BASE_URL": "https://crm-saas-backend-dev.bsmart.workers.dev",
-    // Origins allowed to call the dev API from a browser, comma separated, no spaces. Add the
-    // dev web frontend here when it exists. localhost / 127.0.0.1 on any port are also allowed
+    // Origins allowed to call the dev API from a browser, comma separated, no spaces. The dev
+    // web frontend is https://dev.beassuite.com. localhost / 127.0.0.1 on any port are also allowed
     // by the app's default CORS_ORIGIN_REGEX and the worker's LOCAL_ORIGIN check; the two
     // localhost ports are listed explicitly anyway. deploy_dev.ps1 -Deploy refuses
     // "PLACEHOLDER" and any "asynk.in" domain.
-    "CORS_ORIGINS": "https://crm-saas-backend-dev.bsmart.workers.dev,http://localhost:5173,http://localhost:5174"
+    "CORS_ORIGINS": "https://crm-saas-backend-dev.bsmart.workers.dev,http://localhost:5173,http://localhost:5174,https://dev.beassuite.com"
   },
 
   // "basic" = 1/4 vCPU, 1 GiB memory, 4 GB disk: the smallest type that comfortably holds
