@@ -5,8 +5,9 @@ GET  /orders/{order_id}/whatsapp                          can this firm send + m
 POST /orders/{order_id}/whatsapp/receipt                  (re)send a payment's receipt now
 POST /orders/{order_id}/whatsapp/invoice                  (re)send an invoice now
 
-Receipts (each payment) and invoices (when the order is delivered) are also sent
-automatically -- see whatsapp_service. The invoice PDF itself is GET /invoices/{id}/pdf.
+Receipts (each payment) are also sent automatically. Invoices go out only from these Send
+endpoints, unless WHATSAPP_AUTO_SEND_INVOICES is on -- see whatsapp_service. The invoice PDF
+itself is GET /invoices/{id}/pdf.
 """
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
