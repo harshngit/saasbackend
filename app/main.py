@@ -80,6 +80,7 @@ from app.routers import (
     follow_ups,
     inventory,
     invoices,
+    legal_pages,
     leaves,
     notifications,
     organizations,
@@ -407,6 +408,8 @@ app.include_router(notifications.router)
 app.include_router(plans.router)
 app.include_router(organizations.router)
 app.include_router(settings_router.router)
+app.include_router(legal_pages.public_router)
+app.include_router(legal_pages.admin_router)
 app.include_router(superadmin.router)
 app.include_router(platform.router)
 app.include_router(support.org_router)
