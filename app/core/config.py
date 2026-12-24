@@ -240,6 +240,10 @@ class Settings(BaseSettings):
     msg91_wa_invoice_body_vars: str = "customer_name,order_number,store_name,invoice_number"
     msg91_wa_receipt_template: str = "order_receipt_pdf"
     msg91_wa_receipt_body_vars: str = "customer_name,amount,order_number,order_date,store_name"
+    # Invoices go out on WhatsApp only when a user presses Send (POST .../whatsapp/invoice).
+    # True brings back the old automatic invoice send on delivery / pickup / invoicing.
+    # Payment receipts are not affected by this setting.
+    whatsapp_auto_send_invoices: bool = False
 
     # Request header carrying the real client IP when the app sits behind a proxy that
     # sets it (Cloudflare: CF-Connecting-IP). Empty = use the socket peer address. Only
