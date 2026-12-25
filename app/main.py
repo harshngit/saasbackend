@@ -94,6 +94,7 @@ from app.routers import (
     reports,
     roles,
     sales_orders,
+    create_and_deliver,
     order_whatsapp,
     settings as settings_router,
     suppliers,
@@ -384,6 +385,7 @@ app.include_router(products.router)
 app.include_router(inventory.router)
 app.include_router(warehouses.router)
 app.include_router(suppliers.router)
+app.include_router(create_and_deliver.router)   # before sales_orders: /orders/create-and-deliver
 app.include_router(sales_orders.router)
 app.include_router(order_whatsapp.router)
 app.include_router(delivery_whatsapp.router)
