@@ -72,6 +72,7 @@ from app.routers import (
     brands,
     categories,
     customers,
+    customer_overview,
     dashboard,
     deliveries,
     delivery_whatsapp,
@@ -379,6 +380,7 @@ app.include_router(users.router)
 app.include_router(roles.router)
 app.include_router(teams.router)
 app.include_router(customers.router)
+app.include_router(customer_overview.router)   # GET /customers/{id}/overview
 app.include_router(categories.router)
 app.include_router(brands.router)
 app.include_router(products.router)
