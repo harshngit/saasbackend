@@ -232,6 +232,31 @@ def test_same_key_with_another_body_is_409(f):
     assert r.status_code == 409 and r.json()["detail"]["code"] == "IDEMPOTENCY_KEY_REUSED"
 
 
+def test_two_requests_with_the_same_key_at_the_same_time_make_one_order(f):
+    """Race: the second request passed its key lookup before the first one committed. Its own
+    commit then hits uq_idempotency_user_endpoint_key, everything it did is rolled back and it
+    returns the first request's result."""
+    from app.routers import create_and_deliver as cad
+
+    body, key = _body(f, _product(f), _customer(f), paid=300), _key()
+    first = client.post(URL, json=body, headers={**f["ph"], **key})
+    assert first.status_code == 201, first.text
+    after_first = _counts(f["org_id"])
+
+    real = cad._stored
+    calls = []
+
+    def lookup_before_the_first_commit(db, user_id, k):
+        calls.append(k)
+        return None if len(calls) == 1 else real(db, user_id, k)
+
+    with patch.object(cad, "_stored", side_effect=lookup_before_the_first_commit):
+        second = client.post(URL, json=body, headers={**f["ph"], **key})
+    assert len(calls) == 2  # the up-front lookup, then the one after the IntegrityError
+    assert second.status_code == 200, second.text
+    assert second.json() == {**first.json(), "idempotent_replay": True}
+    assert _counts(f["org_id"]) == after_first  # one order, one payment, one key row, stock unchanged
+
 def test_without_a_key_each_call_is_a_new_order(f):
     body = _body(f, _product(f), _customer(f))
     a = client.post(URL, json=body, headers=f["ph"])
