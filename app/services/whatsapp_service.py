@@ -1,10 +1,13 @@
 """Customer WhatsApp messages through MSG91: each payment Receipt and the order's Invoice, as PDF.
 
-When they go out (automatically):
-- Receipt: for every payment recorded against an order (payment_service.record -- every
+When they go out:
+- Receipt (automatic): for every payment recorded against an order (payment_service.record -- every
   route that takes a payment goes through it). A partial payment gets a "Partially Paid"
   receipt; the payment that settles the order gets a "Fully Paid" one.
-- Invoice: whenever a delivery is confirmed -- partial or full -- (and on pickup / "Delivered"),
+- Invoice: only when a user presses Send (POST /orders/{id}/whatsapp/invoice or
+  POST /delivery/orders/{id}/whatsapp/invoice), default the order's latest invoice.
+  The automatic send below runs only when WHATSAPP_AUTO_SEND_INVOICES is on (default off):
+  whenever a delivery is confirmed -- partial or full -- (and on pickup / "Delivered"),
   each of the order's invoices not sent yet -- the same PDF GET /invoices/{id}/pdf gives
   (format=detailed, the firm's own invoice settings). An invoice made after something was
   delivered (e.g. a per-delivery invoice) goes out when it is made. Credit notes and
@@ -113,8 +116,10 @@ def _queue(db: Session) -> list:
 
 def queue_invoice(db: Session, order, invoice_id: str | None = None) -> None:  # noqa: ANN001
     """Once the current transaction commits, send the order's invoice(s): the one given, or
-    every invoice of the order. Nothing is sent unless something has been delivered by then."""
-    if not settings.whatsapp_enabled or order is None:
+    every invoice of the order. Nothing is sent unless something has been delivered by then.
+    Only when WHATSAPP_AUTO_SEND_INVOICES is on (default off): otherwise invoices go out
+    only from the Send button (the manual endpoints call send() directly)."""
+    if not settings.whatsapp_enabled or not settings.whatsapp_auto_send_invoices or order is None:
         return
     _queue(db).append(("invoice", order.organization_id, order.id, invoice_id, None))
 

@@ -482,6 +482,12 @@ def list_customer_payments(
     becomes a real payment row here and its pending row disappears, so nothing is listed
     twice."""
     customer = _owned_customer(db, customer_id, user)
+    return customer_payment_rows(db, customer, customer_id)
+
+
+def customer_payment_rows(db: Session, customer: Customer, customer_id: str) -> list[CustomerPayment | dict]:
+    """The rows of GET /customers/{id}/payments, newest first (also used by
+    GET /customers/{id}/overview). `customer_id` is the value the payments are matched on."""
     payments: list[CustomerPayment | dict] = (
         db.query(CustomerPayment)
         .filter(CustomerPayment.customer_id == customer_id)

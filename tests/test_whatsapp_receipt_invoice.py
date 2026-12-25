@@ -49,9 +49,11 @@ OK = _resp(200, {"status": "success", "hasError": False, "data": "req-123"})
 
 @pytest.fixture(autouse=True)
 def wa(monkeypatch):
-    """WhatsApp switched on and configured; sends inline; MSG91 mocked (returns OK)."""
+    """WhatsApp switched on and configured; sends inline; MSG91 mocked (returns OK).
+    WHATSAPP_AUTO_SEND_INVOICES on: these tests cover the old automatic invoice send (now
+    opt-in). The default (manual Send only) is in test_whatsapp_manual_invoice_send.py."""
     monkeypatch.setattr(whatsapp_service, "_submit", whatsapp_service._auto_send)
-    with patch.multiple(settings, whatsapp_enabled=True, msg91_auth_key="test-key",
+    with patch.multiple(settings, whatsapp_enabled=True, whatsapp_auto_send_invoices=True, msg91_auth_key="test-key",
                         msg91_whatsapp_number="917981182186", public_base_url="https://api.example.com",
                         r2_account_id=""):
         with patch("app.services.whatsapp_service.http_requests.post", return_value=OK) as post:
