@@ -1,11 +1,11 @@
 """idempotency_keys: stored results of POST requests sent with an Idempotency-Key header
 
-NOT LIVE YET. This file sits in alembic/pending/, which Alembic does not scan, so
-`alembic upgrade head` (run by the container on every boot) does not apply it. To release
-it, after the database backup: move it to alembic/versions/ and check that down_revision
-below is still the current head (`alembic heads`); update it if newer revisions landed.
+LIVE: moved from alembic/pending/ for POST /orders/create-and-deliver. The container runs
+`alembic upgrade head` on boot, so take a PlanetScale backup before deploying it.
 
-Table idempotency_keys (new, empty; creating it locks nothing existing):
+Table idempotency_keys (new, empty). The foreign keys briefly lock organizations and users
+(Postgres), so lock_timeout is 5 s, as in the newest migration: it fails fast instead of
+queueing behind traffic.
   id               VARCHAR(36)  PK
   organization_id  VARCHAR(36)  FK organizations ON DELETE CASCADE
   user_id          VARCHAR(36)  FK users ON DELETE CASCADE
@@ -24,7 +24,7 @@ Downgrade drops the table. Only stored replay results are lost; no business data
 here, and with the header optional every client keeps working without it.
 
 Revision ID: f8a9b0c1d2e3
-Revises: e7f1a2b3c4d5
+Revises: f6a7b8c9d0e1
 """
 
 from typing import Sequence, Union
@@ -33,7 +33,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "f8a9b0c1d2e3"
-down_revision: Union[str, None] = "e7f1a2b3c4d5"
+down_revision: Union[str, None] = "f6a7b8c9d0e1"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
@@ -44,7 +44,13 @@ def _exists() -> bool:
     return sa.inspect(op.get_bind()).has_table(TABLE)
 
 
+def _lock_timeout() -> None:
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute("SET LOCAL lock_timeout = '5s'")
+
+
 def upgrade() -> None:
+    _lock_timeout()
     if _exists():  # re-runnable after a partial run
         return
     op.create_table(
@@ -68,6 +74,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    _lock_timeout()
     if not _exists():
         return
     op.drop_index("ix_idempotency_keys_expires_at", table_name=TABLE)
