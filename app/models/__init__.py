@@ -55,6 +55,8 @@ from app.models.password_reset_token import PasswordResetToken
 from app.models.auth_rate_limit import AuthRateLimitEvent
 from app.models.oauth_exchange_ticket import OAuthExchangeTicket
 from app.models.oauth_registration_ticket import OAuthRegistrationTicket
+from app.models.legal_page import LegalPage, LegalPageVersion
+from app.models.demo_request import DemoRequest, DemoRequestComment, DemoRequestEvent
 from app.models.plan import Plan
 from app.models.platform_request import PlatformFeatureRequest, PlatformUpgradeRequest
 from app.models.support_ticket import SupportTicket, SupportTicketAttachment, SupportTicketMessage
@@ -204,6 +206,11 @@ __all__ = [
     "AuthRateLimitEvent",
     "OAuthExchangeTicket",
     "OAuthRegistrationTicket",
+    "LegalPage",
+    "LegalPageVersion",
+    "DemoRequest",
+    "DemoRequestComment",
+    "DemoRequestEvent",
     "UserRole",
     "SystemRole",
     "PLATFORM_ROLES",
