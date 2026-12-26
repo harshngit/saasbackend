@@ -323,7 +323,10 @@ def test_alembic_has_one_head_the_legal_pages_revision():
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory.from_config(Config(str(REPO / "alembic.ini")))
-    assert script.get_heads() == ["49d0fb5078b8"]
+    # One head; later migrations (demo_requests, c1d2e3f4a5b6) sit on top of the merge revision.
+    heads = script.get_heads()
+    assert len(heads) == 1
+    assert "49d0fb5078b8" in {r.revision for r in script.walk_revisions("base", heads[0])}
     assert tuple(script.get_revision("49d0fb5078b8").down_revision) == ("f8a9b0c1d2e3", "a9b0c1d2e3f4")
     assert script.get_revision("a9b0c1d2e3f4").down_revision == "f6a7b8c9d0e1"
 
