@@ -70,6 +70,8 @@ class CustomerOut(BaseModel):
     maps_longitude: float | None = None
     profile_image_id: str | None = None
     profile_image_url: str | None = None
+    # The same value as `category`, under the Customer Profile's name (basic_information.customer_category).
+    customer_category: str | None = None
 
     city: str | None = None
     last_order_date: datetime | None = None
@@ -81,6 +83,7 @@ class CustomerOut(BaseModel):
     @model_validator(mode="after")
     def _alias_profile_image_url(self) -> "CustomerOut":
         from app.core.files import normalize_file_url
+        self.customer_category = self.category
         if self.profile_image_url is None and self.profile_image_id:
             val = str(self.profile_image_id).strip()
             self.profile_image_url = normalize_file_url(val)

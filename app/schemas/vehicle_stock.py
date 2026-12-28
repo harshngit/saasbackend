@@ -81,6 +81,37 @@ class VehicleClosureItemOut(BaseModel):
     delivered_qty: int = 0
     returned_qty: int = 0
     auto_filled: bool = False
+    # Why returned_qty is what it is (the approver's view). remaining_qty and
+    # left_on_vehicle_qty are always filled; the two figures the server only knows at
+    # submit time (held / expected return) are null on submissions made before they
+    # were recorded.
+    remaining_qty: int = Field(default=0, description="On the vehicle at submit: loaded + extra - delivered")
+    held_for_open_deliveries_qty: int | None = Field(
+        default=None, description="Kept on the vehicle for the partner's deliveries still loaded / in transit")
+    expected_return_qty: int | None = Field(
+        default=None, description="What should come back: remaining_qty - held_for_open_deliveries_qty")
+    left_on_vehicle_qty: int = Field(default=0, description="remaining_qty - returned_qty (stays on the vehicle)")
+
+    @model_validator(mode="after")
+    def _derived(self) -> "VehicleClosureItemOut":
+        computed = max((self.loaded_qty or 0) + (self.extra_qty or 0) - (self.delivered_qty or 0), 0)
+        if not self.remaining_qty:
+            self.remaining_qty = computed
+        self.left_on_vehicle_qty = max(self.remaining_qty - (self.returned_qty or 0), 0)
+        return self
+
+
+# closure.status -> the run's approval_status ("" = never submitted).
+APPROVAL_STATUS_BY_CLOSURE = {"pending_approval": "pending", "approved": "approved", "rejected": "rejected"}
+
+
+def approval_fields(closure) -> tuple[str, str | None]:  # noqa: ANN001
+    """(approval_status, rejection_reason) from a run's newest closure (row, dict or None)."""
+    if closure is None:
+        return "", None
+    get = closure.get if isinstance(closure, dict) else (lambda k: getattr(closure, k, None))
+    state = APPROVAL_STATUS_BY_CLOSURE.get(get("status") or "", get("status") or "")
+    return state, (get("rejection_reason") if state == "rejected" else None)
 
 
 class VehicleClosureOut(BaseModel):
@@ -119,8 +150,18 @@ class VehicleLoadingOut(BaseModel):
     # The newest closure submission (null when the run was never submitted). `status` of the
     # run itself: active | pending_approval | closed.
     closure: VehicleClosureOut | None = None
+    # Flat copies of the newest closure, for apps that do not read `closure`:
+    # "" (never submitted) | pending | approved | rejected; the reason only when rejected.
+    approval_status: str = ""
+    rejection_reason: str | None = None
     created_at: datetime
     updated_at: datetime
+
+    @model_validator(mode="after")
+    def _approval(self) -> "VehicleLoadingOut":
+        self.approval_status, self.rejection_reason = approval_fields(
+            self.closure.model_dump() if self.closure is not None else None)
+        return self
 
 
 class VehicleLoadSummaryOut(BaseModel):
@@ -152,6 +193,8 @@ class VehicleLoadSummaryOut(BaseModel):
     load_status: str = "confirmed"
     session_date: date_type | None = None
     carried_over: bool = False
+    approval_status: str = Field(default="", description='"" | pending | approved | rejected (newest closure)')
+    rejection_reason: str | None = None
     updated_at: datetime
 
 

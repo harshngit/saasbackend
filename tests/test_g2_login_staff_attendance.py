@@ -347,12 +347,16 @@ def _parse(ts: str) -> datetime:
     return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
-def test_staff_detail_follows_admin_create_and_patch():
+def test_staff_detail_follows_admin_create_and_patch(monkeypatch):
     org = _org()
     admin = _user(org, admin=True)
     staff = _user(org)
     with SessionLocal() as db:
-        today = business_time.today(business_time.org_timezone(db, org.id))
+        tz = business_time.org_timezone(db, org.id)
+        today = business_time.today(tz)
+    # PATCH refuses a future logout (G5): run as if it were the end of today.
+    from app.routers import attendance as attendance_router
+    monkeypatch.setattr(attendance_router, "_now", lambda: business_time.day_end(today, tz))
     login = datetime(today.year, today.month, today.day, 3, 30, tzinfo=timezone.utc)
     r = client.post("/attendance", json={
         "user_id": staff.id, "date": today.isoformat(), "office_check_in": login.isoformat(),
