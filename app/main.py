@@ -81,6 +81,7 @@ from app.routers import (
     follow_ups,
     inventory,
     invoices,
+    demo_requests,
     legal_pages,
     leaves,
     notifications,
@@ -414,6 +415,8 @@ app.include_router(organizations.router)
 app.include_router(settings_router.router)
 app.include_router(legal_pages.public_router)
 app.include_router(legal_pages.admin_router)
+app.include_router(demo_requests.public_router)
+app.include_router(demo_requests.admin_router)
 app.include_router(superadmin.router)
 app.include_router(platform.router)
 app.include_router(support.org_router)

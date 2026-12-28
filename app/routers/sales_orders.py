@@ -793,6 +793,61 @@ def import_orders(
     return import_orders_from_file(db, org_id, user, content, filename)
 
 
+def _pay_previous_balance(
+    db: Session,
+    org_id: str,
+    *,
+    customer: Customer,
+    new_invoice_id: str,
+    amount: float,
+    payment_mode: str,
+    order: SalesOrder,
+    user: User,
+    payment_proof_url: str | None,
+) -> CustomerPayment:
+    """The part of an order-creation payment above the order total: one customer payment
+    (no order link, so it never counts as paid on this order) spread over the customer's
+    older open invoices, oldest first. Whatever no invoice takes (e.g. an opening balance)
+    stays on the account and still lowers the outstanding balance. Raises ValueError if it
+    would leave the customer in credit (the balance moved since it was checked)."""
+    older = (
+        db.query(Invoice)
+        .filter(
+            Invoice.organization_id == org_id,
+            Invoice.customer_id == customer.id,
+            Invoice.id != new_invoice_id,
+            Invoice.is_credit_note.is_(False),
+            Invoice.status.notin_(payment_service.UNPAYABLE_INVOICE_STATUSES),
+            Invoice.total > func.coalesce(Invoice.amount_paid, 0),
+        )
+        .order_by(Invoice.invoice_date.asc(), Invoice.created_at.asc(), Invoice.id.asc())
+        .all()
+    )
+    # Lock and re-read them before splitting, so the split uses the committed figures.
+    payment_service.lock_for_payment(db, customer.id, [i.id for i in older])
+    allocations = [
+        {"invoice_id": inv.id, "amount": part}
+        for inv, part in payment_service.split_over(older, amount)
+    ]
+    payment = payment_service.record(
+        db,
+        org_id,
+        customer=customer,
+        amount=amount,
+        payment_mode=payment_mode,
+        allocations=allocations or None,
+        note=f"Previous balance paid during order creation ({order.order_number})",
+        collected_by_user_id=user.id,
+        payment_proof_url=payment_proof_url,
+    )
+    if float(customer.outstanding_balance or 0) < -0.01:
+        raise ValueError(
+            f"paid_amount is more than the order total plus the customer's previous balance "
+            f"(the customer would be {abs(float(customer.outstanding_balance)):.2f} in credit)"
+        )
+    return payment
+
+
 @router.post("", response_model=OrderOut, status_code=status.HTTP_201_CREATED)
 def create_order(
     payload: OrderCreate,
@@ -955,11 +1010,23 @@ def create_order(
     p_status = payload.payment_status.lower() if payload.payment_status else None
     order_total = round(float(order.total or 0.0), 2)
 
-    if paid_amt > order_total:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"paid_amount ({paid_amt}) cannot exceed order total ({order_total})",
-        )
+    # paid_amount may also cover the customer's previous balance: up to order total + what the
+    # customer already owed before this order. The order is paid first; the rest goes to the
+    # older balance (see below). The customer row is locked and re-read so the cap uses the
+    # committed balance.
+    previous_due = 0.0
+    if round(paid_amt, 2) > order_total and customer is not None:
+        payment_service.lock_for_payment(db, customer.id, [])
+        previous_due = max(round(
+            float(customer.opening_balance or 0) + float(customer.total_billed or 0)
+            - float(customer.total_received or 0), 2), 0.0)
+    if round(paid_amt, 2) > round(order_total + previous_due, 2):
+        if previous_due > 0:
+            detail = (f"paid_amount ({paid_amt}) cannot exceed order total ({order_total}) plus the "
+                      f"customer's previous balance ({previous_due}), {round(order_total + previous_due, 2)} in all")
+        else:
+            detail = f"paid_amount ({paid_amt}) cannot exceed order total ({order_total})"
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
     if p_status == "paid" and round(paid_amt, 2) < order_total:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1008,19 +1075,29 @@ def create_order(
         inv = created_invoice
         if inv:
             pay_mode = payload.payment_method or payload.payment_type or "cash"
+            # This order's invoice first; anything above it pays the previous balance.
+            order_part = round(min(paid_amt, payment_service.outstanding(inv)), 2)
+            previous_part = round(paid_amt - order_part, 2)
             try:
-                payment_service.record(
-                    db,
-                    org_id,
-                    customer=customer,
-                    invoice=inv,
-                    amount=paid_amt,
-                    payment_mode=pay_mode,
-                    order_id=order.id,
-                    note=f"Payment recorded during order creation ({order.order_number})",
-                    collected_by_user_id=user.id,
-                    payment_proof_url=payload.payment_proof_url,
-                )
+                if order_part > 0:
+                    payment_service.record(
+                        db,
+                        org_id,
+                        customer=customer,
+                        invoice=inv,
+                        amount=order_part,
+                        payment_mode=pay_mode,
+                        order_id=order.id,
+                        note=f"Payment recorded during order creation ({order.order_number})",
+                        collected_by_user_id=user.id,
+                        payment_proof_url=payload.payment_proof_url,
+                    )
+                if previous_part > 0:
+                    _pay_previous_balance(
+                        db, org_id, customer=customer, new_invoice_id=inv.id, amount=previous_part,
+                        payment_mode=pay_mode, order=order, user=user,
+                        payment_proof_url=payload.payment_proof_url,
+                    )
             except ValueError as err:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
