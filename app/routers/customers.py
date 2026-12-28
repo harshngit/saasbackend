@@ -22,7 +22,8 @@ from app.services import (
     payment_service,
 )
 from app.services.customer_profile_service import DOCUMENT_TYPES, OTHER_DOCUMENT_TYPE
-from app.schemas.customer_profile import CustomerProfileIn, CustomerProfileOut
+from app.core.reference_data import CUSTOMER_CATEGORIES, CUSTOMER_TYPES
+from app.schemas.customer_profile import CustomerProfileIn, CustomerProfileOut, CustomerTypesOut
 from app.core.pagination import paginate
 from app.schemas.pagination import PaginatedResponse
 from app.schemas.ledger import CustomerLedger
@@ -181,6 +182,14 @@ def create_customer(
     db.commit()
     db.refresh(customer)
     return customer_profile_service.build_profile(db, customer)
+
+
+@router.get("/types", response_model=CustomerTypesOut)
+def customer_types(user: User = Depends(_view)) -> CustomerTypesOut:
+    """The allowed Customer Type values (the same list create / update / import check)
+    and the Customer Category suggestions. Category is a separate, free-text field:
+    any text up to 100 characters is saved; the list is only for the dropdown."""
+    return CustomerTypesOut(customer_types=list(CUSTOMER_TYPES), customer_categories=list(CUSTOMER_CATEGORIES))
 
 
 @router.get("/import/template")
