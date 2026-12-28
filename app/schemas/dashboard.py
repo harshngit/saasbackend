@@ -115,10 +115,14 @@ class DashboardFilters(BaseModel):
     warehouse_id: str | None = Field(default=None, description="The selected ID; several are comma-joined (sorted)")
     customer_id: str | None = Field(default=None, description="The selected ID; several are comma-joined (sorted)")
     supplier_id: str | None = Field(default=None, description="The selected ID; several are comma-joined (sorted)")
+    delivery_partner_id: str | None = Field(
+        default=None, description="The selected ID; several are comma-joined (sorted)")
     company_ids: list[str] = Field(default_factory=list, description="Selected company IDs (empty = no filter)")
     warehouse_ids: list[str] = Field(default_factory=list, description="Selected warehouse IDs (empty = no filter)")
     customer_ids: list[str] = Field(default_factory=list, description="Selected customer IDs (empty = no filter)")
     supplier_ids: list[str] = Field(default_factory=list, description="Selected supplier IDs (empty = no filter)")
+    delivery_partner_ids: list[str] = Field(
+        default_factory=list, description="Selected delivery person (user) IDs (empty = no filter)")
 
 
 class DashboardToday(BaseModel):
@@ -161,6 +165,9 @@ class AdminDashboardOut(BaseModel):
     sales_trend: list[SalesTrendPoint]
     stock_watch: list[StockWatchItem]
     recent_orders: list[RecentOrder]
+    applied_delivery_partner_ids: list[str] = Field(
+        default_factory=list,
+        description="The delivery person IDs the figures are narrowed to (sorted); [] when not filtered")
 
 
 # ---------------------------------------------------------------------------------------
