@@ -17,8 +17,8 @@
     "MSG91_WA_RECEIPT_BODY_VARS": "customer_name,amount,order_number,payment_date,store_name",
     "MSG91_WA_INVOICE_TEMPLATE": "order_invoice_pdf",
     "MSG91_WA_INVOICE_BODY_VARS": "customer_name,order_number,store_name,invoice_number",
-    "MSG91_WA_BILL_TEMPLATE": "order_bill_pdf",
-    "MSG91_WA_BILL_BODY_VARS": "customer_name,paid_amount,order_number,order_date,store_name",
+    "MSG91_WA_BILL_TEMPLATE": "delivery_payment_pending_bill",
+    "MSG91_WA_BILL_BODY_VARS": "customer_name,bill_number,store_name,order_total,balance_due",
     "RUN_STARTUP_MIGRATIONS": "false"
   },
 
