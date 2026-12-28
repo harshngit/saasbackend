@@ -240,6 +240,10 @@ class Settings(BaseSettings):
     msg91_wa_invoice_body_vars: str = "customer_name,order_number,store_name,invoice_number"
     msg91_wa_receipt_template: str = "order_receipt_pdf"
     msg91_wa_receipt_body_vars: str = "customer_name,amount,order_number,order_date,store_name"
+    # "Payment not completed" BILL (delivery app button, nothing collected). Empty = the bill
+    # is not sent (a "skipped" row is recorded). Production name: delivery_payment_pending_bill.
+    msg91_wa_bill_template: str = ""
+    msg91_wa_bill_body_vars: str = "customer_name,bill_number,order_total,balance_due,store_name"
     # Invoices go out on WhatsApp only when a user presses Send (POST .../whatsapp/invoice).
     # True brings back the old automatic invoice send on delivery / pickup / invoicing.
     # Payment receipts are not affected by this setting.

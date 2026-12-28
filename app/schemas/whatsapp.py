@@ -12,7 +12,8 @@ class WhatsAppMessageOut(BaseModel):
     order_id: str
     payment_id: str | None = None   # receipts: the payment
     invoice_id: str | None = None   # invoices: the invoice
-    kind: str                     # receipt | invoice
+    delivery_id: str | None = None  # bills ("payment not completed"): the delivery
+    kind: str                     # receipt | invoice | bill
     trigger: str                  # auto | manual
     status: str                   # queued | sent | failed | skipped ("sent" = accepted by MSG91)
     error: str | None = None      # user-safe reason when failed / skipped
@@ -28,6 +29,8 @@ class WhatsAppMessageOut(BaseModel):
         # The row keeps an invoice message's invoice id in payment_id (no extra column).
         if self.kind == "invoice":
             self.invoice_id, self.payment_id = self.payment_id, None
+        elif self.kind == "bill":
+            self.delivery_id, self.payment_id = self.payment_id, None
         return self
 
     @field_validator("to_phone", mode="after")

@@ -856,3 +856,30 @@ class DeliveryConfirmOut(DeliveryOut):
 
 
 AppDeliveryConfirmOut.model_rebuild()
+
+
+class PaymentNotCompletedBody(BaseModel):
+    """POST /deliveries/{id}/payment-not-completed (optional body)."""
+
+    note: str | None = Field(default=None, max_length=500)
+
+
+class PaymentNotCompletedOut(BaseModel):
+    """The "payment not completed" outcome of a delivery. Nothing was paid."""
+
+    delivery_id: str
+    order_id: str
+    order_number: str | None = None
+    payment_status: str = "payment_not_completed"
+    bill_number: str
+    total_amount: float
+    balance_due: float
+    recorded_at: datetime
+    already_recorded: bool = False
+    # The bill's WhatsApp message (sent | failed | skipped), or null while it is still going out.
+    whatsapp_message: "WhatsAppMessageOut | None" = None
+
+
+from app.schemas.whatsapp import WhatsAppMessageOut  # noqa: E402
+
+PaymentNotCompletedOut.model_rebuild()

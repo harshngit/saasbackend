@@ -2809,3 +2809,102 @@ def get_delivery_receipt(
 
 
 
+
+
+# ------------------------------- Payment not completed -------------------------------
+
+from app.models import DeliveryHistory, WhatsAppMessage  # noqa: E402
+from app.schemas.delivery import PaymentNotCompletedBody, PaymentNotCompletedOut  # noqa: E402
+from app.services import whatsapp_service  # noqa: E402
+
+PAYMENT_NOT_COMPLETED_EVENT = "payment_not_completed"
+_BILL_DELIVERED_STATES = ("delivered", "partially_delivered")
+
+
+def _bill_message(db: Session, delivery: Delivery) -> WhatsAppMessage | None:
+    if not whatsapp_service.log_available(db):
+        return None
+    return (db.query(WhatsAppMessage)
+            .filter(WhatsAppMessage.organization_id == delivery.organization_id,
+                    WhatsAppMessage.order_id == delivery.sales_order_id,
+                    WhatsAppMessage.kind == "bill", WhatsAppMessage.payment_id == delivery.id)
+            .order_by(WhatsAppMessage.created_at.desc()).first())
+
+
+@router.post("/{delivery_id}/payment-not-completed", response_model=PaymentNotCompletedOut)
+def payment_not_completed(
+    delivery_id: str,
+    payload: PaymentNotCompletedBody | None = None,
+    user: User = Depends(_edit),
+    _unlocked: User = Depends(require_unlocked_org),
+    db: Session = Depends(get_db),
+) -> PaymentNotCompletedOut:
+    """Delivery app: the goods were delivered but the customer paid nothing.
+
+    Records the outcome on the delivery's timeline (event `payment_not_completed`) and sends
+    the customer a BILL PDF on WhatsApp (total amount and balance due; nothing paid). No
+    receipt, customer payment, collection or journal entry is created.
+
+    Only on a delivery that is yours (a delivery partner reaches only their own; 404
+    otherwise), once it is `delivered` / `partially_delivered`, nothing was collected on
+    it, and the order still has a balance due:
+      409 {"code": "NOT_DELIVERED"}      confirm the delivery first
+      409 {"code": "PAYMENT_COLLECTED"}  a payment was collected on this delivery
+      409 {"code": "NOTHING_DUE"}        the order has no balance due
+    Calling it again (retry / double tap) changes nothing, sends nothing more and returns
+    the first result with `already_recorded: true`. A WhatsApp problem (template not set,
+    send failed) never fails this call: the message row says `skipped` / `failed`.
+    """
+    delivery = _owned_delivery(db, delivery_id, user)
+    # Serialize taps on the same delivery (Postgres); the event check below is the guard.
+    db.query(Delivery.id).filter(Delivery.id == delivery.id).with_for_update().first()
+    order = db.get(SalesOrder, delivery.sales_order_id) if delivery.sales_order_id else None
+    if order is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail={"code": "NOT_DELIVERED", "message": "This delivery has no order."})
+    total, balance = whatsapp_service.bill_figures(db, order)
+    number = whatsapp_service.bill_number(db, order)
+
+    previous = (db.query(DeliveryHistory)
+                .filter(DeliveryHistory.organization_id == delivery.organization_id,
+                        DeliveryHistory.delivery_id == delivery.id,
+                        DeliveryHistory.event_type == PAYMENT_NOT_COMPLETED_EVENT)
+                .order_by(DeliveryHistory.created_at).first())
+    if previous is not None:
+        meta = previous.event_metadata or {}
+        return PaymentNotCompletedOut(
+            delivery_id=delivery.id, order_id=order.id, order_number=order.order_number,
+            bill_number=meta.get("bill_number") or number,
+            total_amount=meta.get("total_amount", total), balance_due=meta.get("balance_due", balance),
+            recorded_at=previous.created_at, already_recorded=True, whatsapp_message=_bill_message(db, delivery),
+        )
+
+    if delivery.status not in _BILL_DELIVERED_STATES:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+            "code": "NOT_DELIVERED", "message": "Confirm the delivery before marking the payment not completed."})
+    collected = db.query(func.coalesce(func.sum(DeliveryCollection.amount), 0.0)).filter(
+        DeliveryCollection.organization_id == delivery.organization_id,
+        DeliveryCollection.delivery_id == delivery.id,
+        DeliveryCollection.reconciliation_status != "voided",
+    ).scalar() or 0.0
+    if float(collected) > 0.009:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+            "code": "PAYMENT_COLLECTED", "message": "A payment was collected on this delivery."})
+    if balance <= 0.009:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+            "code": "NOTHING_DUE", "message": "This order has no balance due."})
+
+    event = delivery_service.record_history(
+        db, delivery, PAYMENT_NOT_COMPLETED_EVENT, actor=user,
+        previous_status=delivery.status, new_status=delivery.status,
+        notes=(payload.note if payload else None) or "Payment not completed",
+        metadata={"bill_number": number, "total_amount": total, "balance_due": balance},
+    )
+    whatsapp_service.queue_bill(db, delivery)
+    db.commit()  # the bill goes out after this commit, off the request thread
+    db.refresh(event)
+    return PaymentNotCompletedOut(
+        delivery_id=delivery.id, order_id=order.id, order_number=order.order_number, bill_number=number,
+        total_amount=total, balance_due=balance, recorded_at=event.created_at,
+        whatsapp_message=_bill_message(db, delivery),
+    )
