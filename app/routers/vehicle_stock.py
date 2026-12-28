@@ -41,7 +41,11 @@ from app.schemas.vehicle_stock import (
     VehicleLoadingOut,
     VehicleClosureOut,
     VehicleReconciliationOut,
+    approval_fields,
 )
+
+# The run statuses that are still open (not closed): GET /vehicle-stock?status=open.
+_OPEN_RUN_STATUSES = ("active", "pending_approval")
 
 router = APIRouter(
     prefix="/vehicle-stock",
@@ -318,8 +322,10 @@ def get_current_stock(
     user: User = Depends(_view),
     db: Session = Depends(get_db),
 ) -> VehicleLoading:
-    """Retrieve what's currently loaded on a delivery partner's vehicle (active session).
-    An active session from an earlier day is returned with `carried_over: true`."""
+    """Retrieve what's currently loaded on a delivery partner's vehicle: the newest open run
+    (`active`, or `pending_approval` while its closure waits for an Admin / Accountant, with
+    approval_status "pending"). An active session from an earlier day is returned with
+    `carried_over: true`. 404 only when the partner has no open run."""
     org_id = _org_id(user)
     # An "own"-scope user may only look up their own current stock — the path
     # param alone (any other partner's user id) must not grant access.
@@ -333,8 +339,10 @@ def get_current_stock(
         .filter(
             VehicleLoading.delivery_partner_id == delivery_partner_id,
             VehicleLoading.organization_id == org_id,
-            VehicleLoading.status == "active",
+            VehicleLoading.status.in_(_OPEN_RUN_STATUSES),
         )
+        # An active run wins over one waiting for approval; then the newest.
+        .order_by((VehicleLoading.status == "active").desc(), VehicleLoading.date.desc(), VehicleLoading.id.desc())
         .first()
     )
     if not loading:
@@ -800,19 +808,25 @@ def list_all_loadings(
     sort_order: str = Query(default="asc", description="Sort order: asc or desc"),
     search: str | None = Query(default=None),
     delivery_partner_id: str | None = Query(default=None),
-    status_filter: str | None = Query(default=None, alias="status"),
+    status_filter: str | None = Query(
+        default=None, alias="status",
+        description="active | pending_approval | closed (exact), or open = active + pending_approval"),
     user: User = Depends(_view),
     db: Session = Depends(get_db),
 ) -> PaginatedResponse[VehicleLoadingOut]:
     """Organization-wide overview for an "all"-scope user (Admin, or a custom
     org-wide role); an "own"-scope user (e.g. Delivery Partner) sees only
     their own sessions — same dynamic list-scoping helper as everywhere else.
+    `status=open` lists every run not closed yet (any day), including runs waiting
+    for closure approval.
     """
     org_id = _org_id(user)
     q = db.query(VehicleLoading).filter(VehicleLoading.organization_id == org_id)
     if delivery_partner_id:
         q = q.filter(VehicleLoading.delivery_partner_id == delivery_partner_id)
-    if status_filter:
+    if status_filter and status_filter.strip().lower() == "open":
+        q = q.filter(VehicleLoading.status.in_(_OPEN_RUN_STATUSES))
+    elif status_filter:
         q = q.filter(VehicleLoading.status == status_filter)
     # team_columns=(): Vehicle Stock is explicitly excluded from Team Scope.
     q = scoping.owned_by(q, db, user, VehicleLoading.delivery_partner_id, team_columns=())
@@ -839,6 +853,7 @@ def _summary(loading: VehicleLoading) -> VehicleLoadSummaryOut:
     loaded = order_units + sum(i.extra_qty or 0 for i in items)
     delivered = sum(i.delivered_qty or 0 for i in items)
     returned = sum(i.returned_qty or 0 for i in items)
+    approval_status, rejection_reason = approval_fields(getattr(loading, "closure", None))
     return VehicleLoadSummaryOut(
         id=loading.id,
         date=loading.date,
@@ -857,6 +872,8 @@ def _summary(loading: VehicleLoading) -> VehicleLoadSummaryOut:
         load_status=loading.load_status,
         session_date=getattr(loading, "session_date", None),
         carried_over=getattr(loading, "carried_over", False),
+        approval_status=approval_status,
+        rejection_reason=rejection_reason,
         updated_at=loading.updated_at,
     )
 

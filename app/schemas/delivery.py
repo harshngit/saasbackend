@@ -643,6 +643,16 @@ class CollectionSummaryOut(BaseModel):
     by_payment_mode: dict[str, CollectionTotals]
 
 
+class CollectionAttachmentOut(BaseModel):
+    """One proof file of a collection, as a working link.
+    kind: payment_proof (the collection's payment_proof_url) | delivery_photo |
+    delivery_signature (the linked delivery's proof of delivery)."""
+
+    url: str
+    name: str | None = None
+    kind: str | None = None
+
+
 class DeliveryCollectionOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -699,6 +709,10 @@ class DeliveryCollectionOut(BaseModel):
                                                                      "null unless completed")
     receipt_number: str | None = Field(default=None, description="Receipt number of customer_payment_id, the "
                                                                  "payment the confirmation created")
+    attachments: list[CollectionAttachmentOut] = Field(
+        default_factory=list,
+        description="Every proof as a link: payment_proof_url first (still sent on its own too), then, "
+                    "in the collection list and detail, the linked delivery's proof photos and signature")
 
     @field_validator("payment_proof_url", mode="after")
     @classmethod
@@ -715,6 +729,9 @@ class DeliveryCollectionOut(BaseModel):
         self.collected_by_user_id = self.delivery_partner_id
         self.reconciled_by_user_id = self.reconciled_by_id
         self.completed_at = self.reconciled_at if self.reconciliation_status == "reconciled" else None
+        if self.payment_proof_url and not any(a.url == self.payment_proof_url for a in self.attachments):
+            self.attachments.insert(0, CollectionAttachmentOut(
+                url=self.payment_proof_url, name="Payment proof", kind="payment_proof"))
         if self.allocations:
             alloc_sum = sum(a.amount for a in self.allocations)
             self.allocated_amount = round(alloc_sum, 2)

@@ -1635,11 +1635,16 @@ def _collections_out(db: Session, rows: list, cls=DeliveryCollectionOut) -> list
     pay_days = collection_dates.payment_dates(db, rows)
     org_id = rows[0].organization_id
     dlv_ids = {r.delivery_id for r in rows if r.delivery_id}
-    deliveries = {
-        d_id: (number, partner)
-        for d_id, number, partner in db.query(Delivery.id, Delivery.delivery_note_number, Delivery.delivery_partner_id)
-        .filter(Delivery.organization_id == org_id, Delivery.id.in_(dlv_ids)).all()
-    } if dlv_ids else {}
+    deliveries = {}
+    delivery_proofs: dict[str, list] = {}
+    if dlv_ids:
+        for d_id, number, partner, photos, signature in (
+            db.query(Delivery.id, Delivery.delivery_note_number, Delivery.delivery_partner_id,
+                     Delivery.pod_photo_file_ids, Delivery.pod_signature_file_id)
+            .filter(Delivery.organization_id == org_id, Delivery.id.in_(dlv_ids)).all()
+        ):
+            deliveries[d_id] = (number, partner)
+            delivery_proofs[d_id] = _delivery_proof_attachments(photos, signature)
     partner_ids = {p for _, p in deliveries.values() if p}
     names = dict(
         db.query(User.id, User.name).filter(User.organization_id == org_id, User.id.in_(partner_ids)).all()
@@ -1673,7 +1678,29 @@ def _collections_out(db: Session, rows: list, cls=DeliveryCollectionOut) -> list
         item.delivery_partner_name = names.get(partner) if partner else None
         item.receipt_number = receipts.get(r.customer_payment_id)
         item.payment_date = pay_days.get(r.id)
+        known = {a.url for a in item.attachments}
+        for att in delivery_proofs.get(r.delivery_id, []):
+            if att.url not in known:
+                item.attachments.append(att)
+                known.add(att.url)
         out.append(item)
+    return out
+
+
+def _delivery_proof_attachments(photos, signature) -> list:  # noqa: ANN001
+    """The delivery's proof of delivery (photo file ids, signature file id) as attachment links."""
+    from app.core.files import normalize_file_url
+    from app.schemas.delivery import CollectionAttachmentOut
+
+    out = []
+    for n, file_id in enumerate([p for p in (photos or []) if isinstance(p, str) and p.strip()], start=1):
+        url = normalize_file_url(file_id)
+        if url:
+            out.append(CollectionAttachmentOut(url=url, name=f"Delivery photo {n}", kind="delivery_photo"))
+    if isinstance(signature, str) and signature.strip():
+        url = normalize_file_url(signature)
+        if url:
+            out.append(CollectionAttachmentOut(url=url, name="Delivery signature", kind="delivery_signature"))
     return out
 
 

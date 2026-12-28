@@ -1,6 +1,6 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from app.models import ATTENDANCE_TYPES
 
@@ -26,6 +26,21 @@ class AttendanceOut(BaseModel):
     departure: datetime | None
     return_to_office: datetime | None
     final_check_out: datetime | None
+    # Display name of user_id (filled by the attendance endpoints; null elsewhere).
+    user_name: str | None = None
+    # Minutes from office_check_in to final_check_out; null until both are recorded.
+    working_minutes: int | None = None
+
+    @model_validator(mode="after")
+    def _working_minutes(self) -> "AttendanceOut":
+        if self.office_check_in is not None and self.final_check_out is not None:
+            start, end = self.office_check_in, self.final_check_out
+            start = start if start.tzinfo else start.replace(tzinfo=timezone.utc)
+            end = end if end.tzinfo else end.replace(tzinfo=timezone.utc)
+            self.working_minutes = max(int((end - start).total_seconds() // 60), 0)
+        else:
+            self.working_minutes = None
+        return self
 
 
 _CHECKPOINTS = ("office_check_in", "departure", "return_to_office", "final_check_out")

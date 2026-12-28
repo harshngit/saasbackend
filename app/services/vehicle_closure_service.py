@@ -156,10 +156,11 @@ def submit(db: Session, user: User, loading: VehicleLoading, items: list, note: 
     snapshot = []
     for line in loading.items:
         remaining = _remaining(line)
+        held = min(out.get((line.product_id, line.variant_id), 0), remaining)
         value = sent.get(line.id)
         auto = value is None
         if auto:
-            value = max(remaining - out.get((line.product_id, line.variant_id), 0), 0)
+            value = remaining - held
         elif value > remaining:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -172,6 +173,10 @@ def submit(db: Session, user: User, loading: VehicleLoading, items: list, note: 
             "product_name": line.product_name, "loaded_qty": line.loaded_qty or 0,
             "extra_qty": line.extra_qty or 0, "delivered_qty": line.delivered_qty or 0,
             "returned_qty": int(value), "auto_filled": auto,
+            # For the approver: why returned_qty is what it is.
+            "remaining_qty": remaining, "held_for_open_deliveries_qty": held,
+            "expected_return_qty": remaining - held,
+            "left_on_vehicle_qty": max(remaining - int(value), 0),
         })
 
     loading.status = RUN_PENDING
