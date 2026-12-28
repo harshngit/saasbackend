@@ -761,6 +761,24 @@ def _amount_row(
     pdf.set_text_color(0, 0, 0)
 
 
+def _payment_status_rows(pdf: FPDF, invoice, width: float, settings: dict) -> None:
+    """Thermal invoice: the PAID / PARTIALLY PAID tag with Amount Paid and Balance Due,
+    under the grand total. Nothing for an unpaid invoice or a credit note."""
+    from app.core.invoice_regular_pdf import payment_tag
+    tag = payment_tag(invoice)
+    if tag is None:
+        return
+    label, paid, balance = tag
+    pdf.ln(1)
+    _font(pdf, settings, "B", "body")
+    pdf.cell(width, 5, _s(label), align="R", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    _font(pdf, settings, "", "body")
+    _amount_row(pdf, "Amount Paid", paid, width, settings=settings)
+    _font(pdf, settings, "B", "body")
+    _amount_row(pdf, "Balance Due", balance, width, settings=settings)
+    _font(pdf, settings, "", "body")
+
+
 def _invoice_footer(
     pdf: FPDF,
     org,
@@ -924,7 +942,8 @@ def invoice_simple_pdf(
     item_images: dict[str, bytes] | None = None,
 ) -> bytes:
     """The short customer copy.
-    No payment status badge, row, or balance due rows are printed.
+    A PAID / PARTIALLY PAID tag with Amount Paid and Balance Due prints once the invoice
+    has received money (nothing for an unpaid invoice or a credit note).
 
     A regular (A4/A5) invoice renders through invoice_regular_pdf, the theme-aware layout
     shared with the detailed format; the code below is the thermal receipt only.
@@ -1017,6 +1036,7 @@ def invoice_simple_pdf(
         _amount_row(pdf, "Tax", invoice.tax, width, settings=settings)
     _font(pdf, settings, "B", "body", offset=2)
     _grand_total_row(pdf, "Total", invoice.total, width, settings, style)
+    _payment_status_rows(pdf, invoice, width, settings)
 
     _invoice_footer(
         pdf, org, settings, fields,
@@ -1047,7 +1067,8 @@ def invoice_detailed_pdf(
     item_images: dict[str, bytes] | None = None,
 ) -> bytes:
     """The full tax invoice: dynamic typography, item table columns, visibility toggles,
-    custom paper and orientation, with all payment status/paid/balance elements omitted.
+    custom paper and orientation, and a PAID / PARTIALLY PAID tag with Amount Paid and
+    Balance Due once the invoice has received money.
 
     A regular (A4/A5) invoice renders through invoice_regular_pdf; the code below is the
     thermal receipt only.
@@ -1212,6 +1233,7 @@ def invoice_detailed_pdf(
         _amount_row(pdf, "Round Off", invoice.round_off, width, settings=settings)
     _font(pdf, settings, "B", "body", offset=2)
     _grand_total_row(pdf, "Grand Total", invoice.total, width, settings, style)
+    _payment_status_rows(pdf, invoice, width, settings)
 
     _invoice_footer(pdf, org, settings, fields, signature=signature, qr=qr, stamp=stamp)
 
