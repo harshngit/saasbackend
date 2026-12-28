@@ -174,7 +174,7 @@ def test_payment_zero_sends_the_bill_once_and_records_nothing_paid(wa):
     assert comps["header_1"]["type"] == "document"
     assert comps["header_1"]["filename"] == f"Bill-{body['bill_number']}-Payment-Not-Completed.pdf"
     assert [comps[f"body_{i}"]["value"] for i in range(1, 6)] == [
-        order["customer_name"], body["bill_number"], "2,000.00", "2,000.00", f["org_name"]]
+        order["customer_name"], body["bill_number"], f["org_name"], "2,000.00", "2,000.00"]
 
     assert _counts(f["org_id"]) == before  # no payment, collection or journal entry
     with SessionLocal() as db:
@@ -182,6 +182,27 @@ def test_payment_zero_sends_the_bill_once_and_records_nothing_paid(wa):
                                                   DeliveryHistory.event_type == "payment_not_completed").all()
         assert len(events) == 1
         assert db.get(SalesOrder, order["id"]).total == 2000
+
+
+def test_bill_variable_order_total_and_balance_differ(wa):
+    """{{1}} name, {{2}} order/invoice no., {{3}} company, {{4}} total, {{5}} balance due; amounts
+    without the rupee sign (the template has its own)."""
+    f = _firm()
+    partner = _partner(f)
+    order, delivery_id = _delivered(f, partner)
+    pay = client.post(f"/orders/{order['id']}/payments", json={"amount": 500, "payment_method": "cash"},
+                      headers=f["h"])
+    assert pay.status_code == 200, pay.text  # paid earlier on the order, nothing on this delivery
+    r = _act(delivery_id, partner["h"])
+    assert r.status_code == 200, r.text
+    assert r.json()["total_amount"] == 2000 and r.json()["balance_due"] == 1500
+    calls = _bill_calls(wa)
+    assert len(calls) == 1
+    comps = calls[0]["payload"]["template"]["to_and_components"][0]["components"]
+    body = [comps[f"body_{i}"]["value"] for i in range(1, 6)]
+    assert body == [order["customer_name"], r.json()["bill_number"], f["org_name"], "2,000.00", "1,500.00"]
+    assert not any("₹" in v for v in body)
+    assert "body_6" not in comps
 
 
 def test_retry_and_double_tap_send_once(wa):
