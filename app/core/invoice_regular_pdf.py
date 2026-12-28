@@ -820,6 +820,50 @@ def _totals(doc: _Doc, invoice, settings: dict, simple: bool = False) -> None:
     doc.y = top + height
 
 
+PAID_COLORS = ((220, 252, 231), (21, 128, 61))          # green: fully paid
+PARTLY_PAID_COLORS = ((254, 243, 199), (180, 83, 9))     # amber: partially paid
+
+
+def payment_tag(invoice) -> tuple[str, float, float] | None:
+    """(label, amount paid, balance due) for an invoice that has received money:
+    "PAID" when nothing is left to pay, else "PARTIALLY PAID". None for an unpaid
+    invoice or a credit note -- nothing is printed for those."""
+    if getattr(invoice, "is_credit_note", False):
+        return None
+    paid = round(float(invoice.amount_paid or 0), 2)
+    if paid <= 0.009:
+        return None
+    balance = round(max(float(invoice.total or 0) - paid, 0.0), 2)
+    return ("PAID" if balance <= 0.009 else "PARTIALLY PAID"), paid, balance
+
+
+def _payment_status(doc: _Doc, invoice) -> None:
+    """The PAID / PARTIALLY PAID tag with Amount Paid and Balance Due, right-aligned
+    under the totals. Nothing for an unpaid invoice."""
+    tag = payment_tag(invoice)
+    if tag is None:
+        return
+    label, paid, balance = tag
+    size, lh = doc.body_px, doc.line(doc.body_px)
+    block_w = min(doc.px(224), doc.width)
+    x0 = doc.left + doc.width - block_w
+    gap = doc.px(4)
+    badge_h = lh + doc.px(4)
+    height = badge_h + gap + 2 * (lh + gap)
+    doc.ensure(height)
+    y = doc.y
+    bg, fg = PAID_COLORS if label == "PAID" else PARTLY_PAID_COLORS
+    badge_w = doc.measure(label, size, "B") + doc.px(16)
+    doc.box(x0 + block_w - badge_w, y, badge_w, badge_h, fill=bg, radius_px=4)
+    doc.text(x0 + block_w - badge_w, y, badge_w, label, size, style="B", color=fg, align="C", height=badge_h)
+    y += badge_h + gap
+    for row_label, value, strong in (("Amount Paid", inr(paid), False), ("Balance Due", inr(balance), True)):
+        doc.text(x0, y, block_w, row_label, size, style="B" if strong else "")
+        doc.text(x0, y, block_w, value, size, style="B" if strong else "", align="R")
+        y += lh + gap
+    doc.y = y
+
+
 def _footer(doc: _Doc, org, invoice, settings: dict, simple: bool, signature, qr, stamp) -> None:
     """InvoiceFooter(). The simple format hides payment details, terms, footer text and the
     signature (InvoicePrintView.jsx); the invoice note still prints."""
@@ -943,5 +987,8 @@ def render_regular_invoice(
     doc.y += gap
     _totals(doc, invoice, settings, simple)
     doc.y += gap
+    if payment_tag(invoice) is not None:
+        _payment_status(doc, invoice)
+        doc.y += gap
     _footer(doc, org, invoice, settings, simple, signature, qr, stamp)
     return bytes(pdf.output())
