@@ -46,3 +46,31 @@ class AttendanceAdminCreate(AttendanceCorrection):
 
     user_id: str
     date: date
+
+
+class AttendanceSummaryStaff(BaseModel):
+    """One staff member in the summary lists. `login` / `logout` are the day's
+    office_check_in / final_check_out (null when not recorded)."""
+
+    id: str
+    name: str
+    employee_id: str | None = None
+    login: datetime | None = None
+    logout: datetime | None = None
+
+
+class AttendanceSummaryOut(BaseModel):
+    """GET /attendance/summary: one day's attendance across the firm's active staff.
+
+    total_staff counts active accounts of the firm, excluding admins (the Company
+    Admin). attended = distinct counted staff with a login (office check-in) that
+    day; not_attended = total_staff - attended; attendance_percentage =
+    attended / total_staff * 100 rounded to 2 decimals (0 when total_staff is 0)."""
+
+    date: date
+    total_staff: int
+    attended: int
+    not_attended: int
+    attendance_percentage: float
+    attended_staff: list[AttendanceSummaryStaff] = []
+    not_attended_staff: list[AttendanceSummaryStaff] = []

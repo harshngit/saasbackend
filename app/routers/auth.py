@@ -162,6 +162,23 @@ def _user_by_login_email(db: Session, email: str) -> User | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _user_by_login_identifier(db: Session, identifier: str) -> User | None:
+    """The one account an email-or-username login names, ignoring case.
+
+    The email is matched first, then the username. Every account the text could
+    name is collected (an email match, plus any username match); if that is not
+    exactly one account -- e.g. one user's email is another user's username, or two
+    usernames differ only in case -- nobody is returned and login answers the
+    generic 401: picking one would be a guess."""
+    text = identifier.strip().lower()
+    if not text:
+        return None
+    by_email = db.query(User).filter(func.lower(User.email) == text).limit(2).all()
+    by_username = db.query(User).filter(func.lower(User.username) == text).limit(2).all()
+    found = {u.id: u for u in (*by_email, *by_username)}
+    return next(iter(found.values())) if len(found) == 1 else None
+
+
 # A login must answer within seconds, never hang: inside the login's own transactions no
 # statement may run longer than LOGIN_STATEMENT_TIMEOUT and no lock is waited for longer
 # than LOGIN_LOCK_TIMEOUT. Set per transaction (set_config(..., true) = SET LOCAL), so it
@@ -194,7 +211,7 @@ def _login_throttled() -> HTTPException:
 
 @router.post("/login", response_model=AuthResponse)
 def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)) -> AuthResponse:
-    """Email + password sign-in.
+    """Email-or-username + password sign-in (see _user_by_login_identifier).
 
     Throttled on failed attempts (rate_limit_service.LOGIN_FAILURES_*), counted per
     client IP + normalized email and per client IP, checked BEFORE the account is
@@ -202,7 +219,8 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     identically. While throttled even the right password gets 429 (otherwise the
     throttle would still confirm a guessed password); a successful login clears that
     IP + email's failures."""
-    email = str(payload.email).strip().lower()
+    # Email or username; the throttle key uses the same normalized text either way.
+    email = payload.identifier
     ip = rate_limit_service.client_ip(request)
     pair = f"{ip}|{email}"
     try:
@@ -216,7 +234,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
             db.commit()
             raise _login_throttled()
 
-        user = _user_by_login_email(db, email)
+        user = _user_by_login_identifier(db, email)
         password_ok = verify_password(payload.password, user.password_hash if user else _DUMMY_PASSWORD_HASH)
         if user is None or not password_ok:
             rate_limit_service.record(db, "login_failure_ip_email", pair)
