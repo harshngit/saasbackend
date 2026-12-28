@@ -350,7 +350,7 @@ def test_partial_then_full_payment_each_get_a_receipt(wa):
         p1, p2 = db.get(CustomerPayment, first.payment_id), db.get(CustomerPayment, second.payment_id)
         d1, _, _ = whatsapp_service.build_receipt(db, o, p1)
         d2, _, _ = whatsapp_service.build_receipt(db, o, p2)
-    assert d1["payment_summary"]["label"] == "PARTIALLY PAID" and d1["headline_amount"] == 2000
+    assert d1["payment_summary"]["label"] == "PAYMENT INCOMPLETE" and d1["headline_amount"] == 2000
     assert ("Balance Due", "₹3,000.00", True) in d1["payment_summary"]["rows"]
     assert d2["payment_summary"]["label"] == "FULLY PAID" and d2["headline_amount"] == 3000
     assert ("Balance Due", "₹0.00", True) in d2["payment_summary"]["rows"]

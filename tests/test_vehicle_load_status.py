@@ -218,7 +218,12 @@ def test_end_of_day_still_works_without_confirm(f):
     assert run["load_status"] == "draft"
     ok = _eod(f, run["id"], returned=5)
     assert ok.status_code == 200, ok.text
-    assert ok.json()["status"] == "closed"
+    # End of day submits the run; it closes (stock back) when an Admin approves (G1).
+    assert ok.json()["status"] == "pending_approval"
+    with SessionLocal() as db:
+        assert stock_service.on_hand(db, f["wh"], f["p"]["A"], None) == 95
+    approved = c.post(f"/vehicle-stock/{run['id']}/closure/approve", headers=f["h"]["admin"], json={})
+    assert approved.status_code == 200 and approved.json()["status"] == "closed"
     with SessionLocal() as db:
         assert stock_service.on_hand(db, f["wh"], f["p"]["A"], None) == 100
 

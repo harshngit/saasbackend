@@ -68,6 +68,8 @@ _ASSIGNABLE = require_permission("follow_ups", "create")
 
 # Used when a firm has not set its own employee_id_prefix in Company Settings.
 DEFAULT_EMPLOYEE_ID_PREFIX = "EMP-"
+# users.username is String(50); an email longer than this cannot be the default username.
+USERNAME_MAX_LENGTH = 50
 
 
 def _resolve_role(db: Session, admin: User, role_id: str | None, role_name: str | None) -> Role:
@@ -137,7 +139,11 @@ def _email_taken(db: Session, email: str, exclude_id: str | None = None) -> bool
 
 
 def _username_taken(db: Session, username: str, exclude_id: str | None = None) -> bool:
-    query = db.query(User).filter(User.username == username)
+    """Login accepts an email or a username, ignoring case, so a username must not
+    match another account's username in any case, nor another account's email --
+    otherwise one login text would name two people (login then refuses both)."""
+    text = username.strip().lower()
+    query = db.query(User).filter(or_(func.lower(User.username) == text, func.lower(User.email) == text))
     if exclude_id is not None:
         query = query.filter(User.id != exclude_id)
     return db.query(query.exists()).scalar()
@@ -310,8 +316,27 @@ def create_staff(
 
     if _email_taken(db, email):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered")
-    if data.get("username") and _username_taken(db, data["username"]):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Username already taken")
+    if not data.get("username"):
+        # No username given: the login email is the username, if it fits the column.
+        if len(email) > USERNAME_MAX_LENGTH:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"The email is longer than {USERNAME_MAX_LENGTH} characters, so it cannot be used "
+                       "as the username. Enter a username (login_security.username).",
+            )
+        data["username"] = email
+    if _username_taken(db, data["username"]):
+        # The clash is this very email on another account: say so, as the email check does.
+        same_email = data["username"].strip().lower() == email.strip().lower() and db.query(
+            db.query(User).filter(func.lower(User.email) == email.strip().lower()).exists()
+        ).scalar()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email already registered" if same_email else "Username already taken",
+        )
+    if not data.get("reporting_manager_id") and admin.organization_id is not None:
+        # No reporting manager given: the employee reports to the Admin creating them.
+        data["reporting_manager_id"] = admin.id
 
     _check_columns(db, admin, data)
     data["employee_id"] = numbering_service.next_transactional_number(
@@ -576,7 +601,8 @@ def update_user(
     _clean_identity_fields(data)
     # The label and the login identifier are the two columns that cannot be empty,
     # so an explicit null for them means "leave it alone", not "erase it".
-    for required in ("name", "email"):
+    # A blank username on edit is "leave it alone" too: login may depend on it.
+    for required in ("name", "email", "username"):
         if required in data and data[required] is None:
             del data[required]
 

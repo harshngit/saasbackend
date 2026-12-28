@@ -42,10 +42,13 @@ def annotate(db: Session, org_id: str, loadings) -> None:  # noqa: ANN001
     run from an earlier day) on each session, for the response schemas."""
     tz = business_time.org_timezone(db, org_id)
     today = business_time.today(tz)
-    for loading in loadings:
-        if loading is None:
-            continue
+    rows = [loading for loading in loadings if loading is not None]
+    from app.services import vehicle_closure_service
+    closures = vehicle_closure_service.latest(db, [loading.id for loading in rows])
+    for loading in rows:
         day = session_date(loading, tz)
         loading.session_date = day
         loading.carried_over = loading.status == "active" and day < today
+        # The newest closure submission, for VehicleLoadingOut.closure (None if never submitted).
+        loading.closure = closures.get(loading.id)
 

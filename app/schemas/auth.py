@@ -57,8 +57,24 @@ class RegisterOrganization(OrganizationRegistrationFields):
 
 
 class LoginRequest(BaseModel):
-    email: EmailStr
+    """Password sign-in. The existing `email` field takes an email OR a username
+    (older clients keep sending `email` unchanged). A client may send `username`
+    instead; when both are sent, `email` wins."""
+
+    email: str | None = Field(default=None, max_length=255, description="Email or username")
+    username: str | None = Field(default=None, max_length=255, description="Optional: username or email")
     password: str = Field(min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def _identifier_required(self) -> "LoginRequest":
+        if not (self.email or "").strip() and not (self.username or "").strip():
+            raise ValueError("Enter your email or username")
+        return self
+
+    @property
+    def identifier(self) -> str:
+        """What the person typed, trimmed and lowercased (matching is case-insensitive)."""
+        return ((self.email or "").strip() or (self.username or "").strip()).lower()
 
 
 class GoogleAuthRequest(BaseModel):

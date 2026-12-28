@@ -9,7 +9,7 @@ from app.schemas.customer_profile import (
     SECTION_FIELDS,
     AdditionalInformation,
     AddressInformation,
-    BasicInformation,
+    BasicInformationOut,
     BusinessTaxInformation,
     ContactInformation,
     CustomerProfileOut,
@@ -26,7 +26,7 @@ from app.schemas.customer_profile import (
 from app.schemas.customer_profile import COLUMN_FOR
 
 _SECTION_MODELS = {
-    "basic_information": BasicInformation,
+    "basic_information": BasicInformationOut,
     "contact_information": ContactInformation,
     "address_information": AddressInformation,
     "business_tax_information": BusinessTaxInformation,
