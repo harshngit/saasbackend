@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.core import scoping
 from app.core.locking import lock_owned
 from app.core.database import get_db
-from app.core.deps import require_entitlement, require_permission, require_unlocked_org
+from app.core.deps import get_current_user, require_entitlement, require_permission, require_unlocked_org
 from app.core.sorting import apply_sorting
 from app.models import (
     Delivery,
@@ -26,8 +26,10 @@ from app.models import (
 from app.core.pagination import paginate
 from app.schemas.pagination import PaginatedResponse
 from app.services import day_end_service
-from app.services import delivery_service, stock_service, vehicle_session_service
+from app.services import delivery_service, stock_service, vehicle_closure_service, vehicle_session_service
 from app.schemas.vehicle_stock import (
+    ClosureApproveBody,
+    ClosureRejectBody,
     DeliveryLoadOut,
     EditLoadBody,
     EndOfDayBody,
@@ -37,6 +39,7 @@ from app.schemas.vehicle_stock import (
     VehicleLoadingCreate,
     VehicleLoadSummaryOut,
     VehicleLoadingOut,
+    VehicleClosureOut,
     VehicleReconciliationOut,
 )
 
@@ -585,67 +588,81 @@ def edit_load(
 @router.post("/{id}/end-of-day", response_model=VehicleLoadingOut)
 def record_returns(
     id: str,
-    payload: EndOfDayBody,
+    payload: EndOfDayBody | None = None,
     user: User = Depends(_edit),
     _unlocked: User = Depends(require_unlocked_org),
     db: Session = Depends(get_db),
 ) -> VehicleLoading:
-    """Record actual returned stock at the end of the day. Closes the loading session."""
+    """Submit the run for closure (end of day): status becomes `pending_approval`.
+
+    Every line gets a returned quantity: the one sent for it, else what is left on the
+    vehicle (loaded + extra - delivered, less what is still out for the partner's open
+    deliveries). Nothing goes back into the warehouse yet: that happens when an Admin or
+    Accountant approves (POST /vehicle-stock/{id}/closure/approve). Also a run from an
+    earlier day can be submitted.
+
+    Errors: 400 the run is closed / an item is not on the run / a returned quantity is
+    more than is left; 409 {"code": "CLOSURE_PENDING"} already waiting for approval."""
     org_id = _org_id(user)
     loading = _owned(db, id, org_id, user)
-    # Row-lock and re-read before the status check: two end-of-day submissions at once
-    # must not both return the stock to the warehouse.
-    loading = lock_owned(db, VehicleLoading, loading.id, org_id)
-    if loading.status != "active":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Loading session is not active")
-    # A submitted / approved Day-End freezes that day's vehicle stock: refuse before any write.
-    day_end_service.require_stock_day_open(db, org_id, loading.delivery_partner_id)
-
-    wh_id = loading.warehouse_id or stock_service.default_warehouse(db, org_id).id
-    warehouse = stock_service.owned_warehouse(db, wh_id, org_id, require_active=True)
-    if warehouse is None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid source warehouse for EOD return")
-
-    for it in payload.items:
-        match = next(
-            (
-                x
-                for x in loading.items
-                if x.product_id == it.product_id and x.variant_id == it.variant_id
-            ),
-            None,
-        )
-        if not match:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Item not found in this loading session.",
-            )
-
-        available_stock = (match.loaded_qty or 0) + (match.extra_qty or 0) - (match.delivered_qty or 0)
-        if it.returned_qty > available_stock:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"Returned quantity ({it.returned_qty}) cannot exceed available vehicle stock ({available_stock}) "
-                    f"for {match.product_name}."
-                ),
-            )
-
-        match.returned_qty = it.returned_qty
-
-        # Return stock to exact source warehouse
-        stock_service.adjust_on_hand(
-            db, org_id, warehouse.id, it.product_id, it.variant_id,
-            it.returned_qty, movement_type="adjustment",
-            note=f"Vehicle End-of-Day Return (Session: {id[:8]})",
-            created_by=user.id,
-        )
-
-    loading.status = "closed"
-    db.commit()
-    db.refresh(loading)
+    body = payload or EndOfDayBody()
+    loading = vehicle_closure_service.submit(db, user, loading, body.items, body.note)
     vehicle_session_service.annotate(db, org_id, [loading])
     return loading
+
+
+def _review_target(db: Session, id: str, user: User) -> str:
+    org_id = _org_id(user)
+    vehicle_closure_service.require_reviewer(db, user)
+    loading = db.get(VehicleLoading, id)
+    if loading is None or loading.organization_id != org_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle loading session not found")
+    return org_id
+
+
+@router.post("/{id}/closure/approve", response_model=VehicleLoadingOut)
+def approve_closure(
+    id: str,
+    payload: ClosureApproveBody | None = None,
+    user: User = Depends(get_current_user),
+    _unlocked: User = Depends(require_unlocked_org),
+    db: Session = Depends(get_db),
+) -> VehicleLoading:
+    """Admin / Accountant: approve a submitted closure. The run becomes `closed` and each
+    line's returned quantity is added to the run's warehouse -- exactly once (a repeated or
+    concurrent approval gets 409 {"code": "CLOSURE_NOT_PENDING"} and moves nothing)."""
+    org_id = _review_target(db, id, user)
+    loading = vehicle_closure_service.approve(db, user, id, org_id, payload.note if payload else None)
+    vehicle_session_service.annotate(db, org_id, [loading])
+    return loading
+
+
+@router.post("/{id}/closure/reject", response_model=VehicleLoadingOut)
+def reject_closure(
+    id: str,
+    payload: ClosureRejectBody,
+    user: User = Depends(get_current_user),
+    _unlocked: User = Depends(require_unlocked_org),
+    db: Session = Depends(get_db),
+) -> VehicleLoading:
+    """Admin / Accountant: reject a submitted closure (reason required). The run is
+    `active` again with returned quantities back to 0; correct it and submit again."""
+    org_id = _review_target(db, id, user)
+    loading = vehicle_closure_service.reject(db, user, id, org_id, payload.reason)
+    vehicle_session_service.annotate(db, org_id, [loading])
+    return loading
+
+
+@router.get("/{id}/closures", response_model=list[VehicleClosureOut])
+def closure_history(
+    id: str,
+    user: User = Depends(_view),
+    db: Session = Depends(get_db),
+) -> list:
+    """Every closure submission of the run, newest first."""
+    org_id = _org_id(user)
+    loading = _owned(db, id, org_id, user)
+    return vehicle_closure_service.history(db, loading.id)
 
 
 @router.post("/{id}/confirm", response_model=VehicleLoadingOut)
@@ -869,12 +886,12 @@ def todays_vehicle_loads(
     day = business_time.today(tz)
     q = _scoped_loadings(db, user, org_id).filter(
         or_(
-            VehicleLoading.status == "active",
+            VehicleLoading.status.in_(("active", "pending_approval")),
             VehicleLoading.date.between(business_time.day_start(day, tz), business_time.day_end(day, tz)),
         )
     )
     rows = q.order_by(VehicleLoading.date.desc(), VehicleLoading.id.desc()).all()
-    rows.sort(key=lambda r: r.status != "active")  # stable: active first, newest first within
+    rows.sort(key=lambda r: r.status == "closed")  # stable: open (active / pending) first, newest first within
     vehicle_session_service.annotate(db, org_id, rows)
     return [_summary(r) for r in rows]
 
@@ -940,6 +957,34 @@ def vehicle_load_history(
         page_size=result.page_size,
         total_pages=result.total_pages,
     )
+
+
+@router.get("/closures/pending", response_model=list[VehicleLoadingOut])
+def pending_closures(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[VehicleLoading]:
+    """Admin / Accountant: every run waiting for closure approval, oldest first."""
+    org_id = _org_id(user)
+    vehicle_closure_service.require_reviewer(db, user)
+    rows = vehicle_closure_service.pending_runs(db, org_id)
+    vehicle_session_service.annotate(db, org_id, rows)
+    return rows
+
+
+@router.get("/previous-days/open", response_model=list[VehicleLoadingOut])
+def previous_day_open_runs(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[VehicleLoading]:
+    """Admin / Accountant: runs started before today that are still `active` or
+    `pending_approval`, oldest first. Submit one with POST /{id}/end-of-day (Admin), approve
+    with POST /{id}/closure/approve."""
+    org_id = _org_id(user)
+    vehicle_closure_service.require_reviewer(db, user)
+    rows = vehicle_closure_service.previous_day_runs(db, org_id)
+    vehicle_session_service.annotate(db, org_id, rows)
+    return rows
 
 
 @router.get("/{id}", response_model=VehicleLoadingOut)

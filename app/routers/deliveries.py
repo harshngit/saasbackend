@@ -2576,6 +2576,44 @@ def get_delivery_details(
     }
 
 
+def _count_delivered_on_vehicle(db: Session, org_id: str, order: SalesOrder, targets: dict[str, float]) -> None:
+    """A vehicle-stock order handed over through PATCH /deliveries/{id}/status: raise each
+    order line's delivered_quantity to its target (delivered so far) and count only the
+    increase on the driver's active run -- so a repeated "Delivered", or a "Delivered" after
+    a "Partial", never counts the same units twice. Never more than is left on the run's
+    line. Lines without a target are left alone."""
+    if order.source != "delivery_vehicle" or not order.assigned_delivery_partner_id or not targets:
+        return
+    loading = (
+        db.query(VehicleLoading)
+        .filter(
+            VehicleLoading.delivery_partner_id == order.assigned_delivery_partner_id,
+            VehicleLoading.organization_id == org_id,
+            VehicleLoading.status == "active",
+        )
+        .first()
+    )
+    for item in order.items:
+        if item.id not in targets:
+            continue
+        target = min(float(targets[item.id]), float(item.quantity or 0))
+        increase = round(target - float(item.delivered_quantity or 0), 3)
+        if increase <= 0:
+            continue
+        item.delivered_quantity = target
+        if loading is None:
+            continue
+        match = next(
+            (x for x in loading.items if x.product_id == item.product_id and x.variant_id == item.variant_id),
+            None,
+        )
+        if match is None:
+            continue
+        room = max((match.loaded_qty or 0) + (match.extra_qty or 0) - (match.delivered_qty or 0)
+                   - (match.returned_qty or 0), 0)
+        match.delivered_qty = (match.delivered_qty or 0) + min(int(round(increase)), room)
+
+
 @router.patch("/{id}/status")
 def update_delivery_status(
     id: str,
@@ -2601,6 +2639,15 @@ def update_delivery_status(
     # Deliver outcome mapping
     # choices: Delivered | Partial | Failed | Rescheduled
     previous_order_status = order.status
+    partial_targets: dict[str, float] = {}
+    if payload.status == "Partial" and payload.items:
+        lines = {item.id: item for item in order.items}
+        for line in payload.items:
+            item = lines.get(line.order_item_id)
+            if item is None:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail=f"order_item_id {line.order_item_id} is not on this order")
+            partial_targets[item.id] = min(float(line.delivered_quantity), float(item.quantity or 0))
     if payload.status == "Delivered":
         order.fulfilment_status = "delivered"
         order.status = "completed"
@@ -2608,58 +2655,18 @@ def update_delivery_status(
         from app.services import whatsapp_service
         whatsapp_service.queue_invoice(db, order)
         
-        # If source is vehicle stock, increment driver's loading delivered_qty
-        if order.source == "delivery_vehicle" and order.assigned_delivery_partner_id:
-            loading = (
-                db.query(VehicleLoading)
-                .filter(
-                    VehicleLoading.delivery_partner_id == order.assigned_delivery_partner_id,
-                    VehicleLoading.organization_id == org_id,
-                    VehicleLoading.status == "active",
-                )
-                .first()
-            )
-            if loading:
-                for item in order.items:
-                    match = next(
-                        (
-                            x
-                            for x in loading.items
-                            if x.product_id == item.product_id and x.variant_id == item.variant_id
-                        ),
-                        None,
-                    )
-                    if match:
-                        match.delivered_qty += item.quantity
+        # If source is vehicle stock, count what was handed over on the driver's run --
+        # only what is not counted yet (see _count_delivered_on_vehicle).
+        _count_delivered_on_vehicle(db, org_id, order, {item.id: item.quantity for item in order.items})
 
     elif payload.status == "Partial":
         order.fulfilment_status = "partially_delivered"
         order.status = "processing"
         order.reject_reason = payload.reason
         
-        # Assume order items were partially delivered
-        if order.source == "delivery_vehicle" and order.assigned_delivery_partner_id:
-            loading = (
-                db.query(VehicleLoading)
-                .filter(
-                    VehicleLoading.delivery_partner_id == order.assigned_delivery_partner_id,
-                    VehicleLoading.organization_id == org_id,
-                    VehicleLoading.status == "active",
-                )
-                .first()
-            )
-            if loading:
-                for item in order.items:
-                    match = next(
-                        (
-                            x
-                            for x in loading.items
-                            if x.product_id == item.product_id and x.variant_id == item.variant_id
-                        ),
-                        None,
-                    )
-                    if match:
-                        match.delivered_qty += item.quantity
+        # Only the quantities the app reports (`items`: delivered so far per line). Without
+        # them nothing is counted on the vehicle -- it used to count every whole line.
+        _count_delivered_on_vehicle(db, org_id, order, partial_targets)
 
     elif payload.status == "Failed":
         order.fulfilment_status = "failed"
@@ -2690,7 +2697,12 @@ def update_delivery_status(
             if delivery_status in ("delivered", "partially_delivered"):
                 delivery.confirmed_at = delivery.confirmed_at or datetime.now(timezone.utc)
                 for line in delivery.items:
-                    if not line.delivered_quantity:
+                    if delivery_status == "partially_delivered":
+                        # Partial: what the app reported for the line, never the whole line.
+                        if line.order_item_id in partial_targets:
+                            line.delivered_quantity = min(partial_targets[line.order_item_id],
+                                                          float(line.planned_quantity or 0))
+                    elif not line.delivered_quantity:
                         line.delivered_quantity = line.planned_quantity
             if delivery_status == "failed":
                 delivery.failure_reason = payload.reason or delivery.failure_reason

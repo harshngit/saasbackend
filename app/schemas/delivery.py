@@ -4,9 +4,20 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 from app.core.workflow import public_delivery_status, public_order_status
 
 
+class DeliveryStatusLine(BaseModel):
+    """What the customer has received in total so far on one order line (Partial)."""
+    order_item_id: str
+    delivered_quantity: float = Field(ge=0)
+
+
 class DeliveryStatusUpdate(BaseModel):
     status: str = Field(description="Delivered | Partial | Failed | Rescheduled")
     reason: str | None = Field(default=None, max_length=500)
+    items: list[DeliveryStatusLine] | None = Field(
+        default=None,
+        description="Partial only: the quantity delivered so far per order line (a total, not "
+                    "this hand-over). Lines left out keep what was already recorded.",
+    )
 
     @field_validator("status")
     @classmethod
