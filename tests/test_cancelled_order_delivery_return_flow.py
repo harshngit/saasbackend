@@ -140,6 +140,10 @@ def test_return_flow_for_loaded_delivery_under_cancelled_order():
     r = _call("POST", f"/vehicle-stock/{loading_id}/end-of-day", ctx["admin"], "4b. end-of-day return",
               json={"items": [{"product_id": ctx["prod"], "variant_id": None, "returned_qty": 10}]})
     assert r.status_code == 200, r.text
+    assert r.json()["status"] == "pending_approval"  # submitted: closes when approved (G1)
+    assert _on_hand(ctx) == start - 10
+    r = _call("POST", f"/vehicle-stock/{loading_id}/closure/approve", ctx["admin"], "4c. closure approved", json={})
+    assert r.status_code == 200, r.text
     assert r.json()["status"] == "closed"
     assert _on_hand(ctx) == start  # back in the warehouse
     STEPS.append(f"   warehouse on_hand: {start} -> {start - 10} (load) -> {start} (end-of-day return)")

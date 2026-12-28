@@ -94,6 +94,34 @@ class BasicInformation(BaseModel):
     profile_image_id: str | None = Field(default=None, description="URL from POST /files/upload")
 
 
+class BasicInformationOut(BasicInformation):
+    """Read side of basic_information.
+
+    - `customer_type` comes back exactly as stored: a customer saved with a value that
+      is no longer in CUSTOMER_TYPES still opens (only writes are checked).
+    - `profile_image_id` stays the stored value (apps send it back on update);
+      `profile_image_url` is the same file as a working link (normalize_file_url, the
+      helper the customer list uses)."""
+
+    customer_type: str | None = Field(default=None, description=" | ".join(CUSTOMER_TYPES))
+    profile_image_url: str | None = Field(default=None, description="profile_image_id as a working link")
+
+    @model_validator(mode="after")
+    def _profile_image_link(self) -> "BasicInformationOut":
+        from app.core.files import normalize_file_url
+
+        self.profile_image_url = normalize_file_url(self.profile_image_id)
+        return self
+
+
+class CustomerTypesOut(BaseModel):
+    """GET /customers/types: the one list web and mobile both use."""
+
+    customer_types: list[str] = Field(description="Allowed basic_information.customer_type values")
+    customer_categories: list[str] = Field(description="Suggestions for basic_information.customer_category")
+    category_is_free_text: bool = True
+
+
 class ContactInformation(BaseModel):
     primary_contact_person: str | None = Field(default=None, max_length=150)
     designation: str | None = Field(default=None, max_length=100)
@@ -308,7 +336,7 @@ class CustomerProfileOut(BaseModel):
     customer_id: str | None = None
     organization_id: str
 
-    basic_information: BasicInformation
+    basic_information: BasicInformationOut
     contact_information: ContactInformation
     address_information: AddressInformation
     business_tax_information: BusinessTaxInformation

@@ -4,9 +4,20 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 from app.core.workflow import public_delivery_status, public_order_status
 
 
+class DeliveryStatusLine(BaseModel):
+    """What the customer has received in total so far on one order line (Partial)."""
+    order_item_id: str
+    delivered_quantity: float = Field(ge=0)
+
+
 class DeliveryStatusUpdate(BaseModel):
     status: str = Field(description="Delivered | Partial | Failed | Rescheduled")
     reason: str | None = Field(default=None, max_length=500)
+    items: list[DeliveryStatusLine] | None = Field(
+        default=None,
+        description="Partial only: the quantity delivered so far per order line (a total, not "
+                    "this hand-over). Lines left out keep what was already recorded.",
+    )
 
     @field_validator("status")
     @classmethod
@@ -845,3 +856,30 @@ class DeliveryConfirmOut(DeliveryOut):
 
 
 AppDeliveryConfirmOut.model_rebuild()
+
+
+class PaymentNotCompletedBody(BaseModel):
+    """POST /deliveries/{id}/payment-not-completed (optional body)."""
+
+    note: str | None = Field(default=None, max_length=500)
+
+
+class PaymentNotCompletedOut(BaseModel):
+    """The "payment not completed" outcome of a delivery. Nothing was paid."""
+
+    delivery_id: str
+    order_id: str
+    order_number: str | None = None
+    payment_status: str = "payment_not_completed"
+    bill_number: str
+    total_amount: float
+    balance_due: float
+    recorded_at: datetime
+    already_recorded: bool = False
+    # The bill's WhatsApp message (sent | failed | skipped), or null while it is still going out.
+    whatsapp_message: "WhatsAppMessageOut | None" = None
+
+
+from app.schemas.whatsapp import WhatsAppMessageOut  # noqa: E402
+
+PaymentNotCompletedOut.model_rebuild()

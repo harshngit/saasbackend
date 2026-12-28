@@ -71,6 +71,35 @@ class VehicleBrief(BaseModel):
     capacity_kg: float | None = None
 
 
+class VehicleClosureItemOut(BaseModel):
+    loading_item_id: str | None = None
+    product_id: str | None = None
+    variant_id: str | None = None
+    product_name: str | None = None
+    loaded_qty: int = 0
+    extra_qty: int = 0
+    delivered_qty: int = 0
+    returned_qty: int = 0
+    auto_filled: bool = False
+
+
+class VehicleClosureOut(BaseModel):
+    """One closure submission of a run. status: pending_approval | approved | rejected."""
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    loading_id: str
+    status: str
+    items: list[VehicleClosureItemOut] = []
+    note: str | None = None
+    submitted_by_id: str | None = None
+    submitted_at: datetime
+    reviewed_by_id: str | None = None
+    reviewed_at: datetime | None = None
+    review_note: str | None = None
+    rejection_reason: str | None = None
+
+
 class VehicleLoadingOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -87,6 +116,9 @@ class VehicleLoadingOut(BaseModel):
     session_date: date_type | None = None
     carried_over: bool = False
     items: list[VehicleLoadingItemOut]
+    # The newest closure submission (null when the run was never submitted). `status` of the
+    # run itself: active | pending_approval | closed.
+    closure: VehicleClosureOut | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -209,9 +241,19 @@ class EditLoadBody(BaseModel):
 
 
 class EndOfDayItem(BaseModel):
-    product_id: str
+    """One line's returned quantity. Name the line by `loading_item_id`, or by
+    `product_id` (+ `variant_id`). `returned_qty` left out or null: the server fills
+    what is left on the vehicle."""
+    loading_item_id: str | None = None
+    product_id: str | None = None
     variant_id: str | None = None
-    returned_qty: int = Field(ge=0)
+    returned_qty: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _named(self) -> "EndOfDayItem":
+        if not self.loading_item_id and not self.product_id:
+            raise ValueError("loading_item_id or product_id is required")
+        return self
 
     @field_validator("variant_id", mode="before")
     @classmethod
@@ -220,7 +262,18 @@ class EndOfDayItem(BaseModel):
 
 
 class EndOfDayBody(BaseModel):
-    items: list[EndOfDayItem] = Field(min_length=1)
+    """Submit the run for closure. Lines not listed (or listed without returned_qty) get
+    returned = loaded + extra - delivered (less what is still out for open deliveries)."""
+    items: list[EndOfDayItem] = Field(default_factory=list)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class ClosureApproveBody(BaseModel):
+    note: str | None = Field(default=None, max_length=500)
+
+
+class ClosureRejectBody(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
 
 
 class ReconcileItemIn(BaseModel):

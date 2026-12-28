@@ -94,6 +94,14 @@ def _blank_to_none(value: object) -> object:
     return None if value == "" else value
 
 
+def _blank_username_to_none(value: object) -> object:
+    """A username is trimmed; blank or spaces-only becomes "not set"."""
+    if isinstance(value, str):
+        value = value.strip()
+        return value or None
+    return value
+
+
 OptionalEmail = Annotated[EmailStr | None, BeforeValidator(_blank_to_none)]
 OptionalLoginEmail = Annotated[LoginEmail | None, BeforeValidator(_blank_to_none)]
 OptionalDate = Annotated[datetime | None, BeforeValidator(_blank_to_none)]
@@ -179,7 +187,10 @@ class LoginSecurity(BaseModel):
     """Write side of the login account. `password` is accepted on update too, so
     one PATCH can change the credentials along with everything else."""
 
-    username: str | None = Field(default=None, min_length=3, max_length=50)
+    # Blank / spaces-only means "not set" (create then defaults it to the email).
+    username: Annotated[str | None, BeforeValidator(_blank_username_to_none)] = Field(
+        default=None, min_length=3, max_length=50
+    )
     password: str | None = Field(default=None, min_length=8, max_length=128)
     confirm_password: str | None = Field(default=None, min_length=8, max_length=128)
 

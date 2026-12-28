@@ -16,7 +16,14 @@ from app.core.deps import (
 from app.core.pagination import paginate
 from app.core.sorting import apply_sorting
 from app.models import ATTENDANCE_TYPES, Attendance, SystemRole, User
-from app.schemas.attendance import AttendanceAdminCreate, AttendanceCorrection, AttendanceOut, CheckInBody
+from app.schemas.attendance import (
+    AttendanceAdminCreate,
+    AttendanceCorrection,
+    AttendanceOut,
+    AttendanceSummaryOut,
+    AttendanceSummaryStaff,
+    CheckInBody,
+)
 from app.schemas.pagination import PaginatedResponse
 
 
@@ -145,6 +152,70 @@ def all_attendance(
         secondary_key=Attendance.id.desc(),
     )
     return paginate(query, page=page, page_size=page_size)
+
+
+# Not counted as staff in the summary: the firm's admin (Company Admin) accounts.
+_NOT_STAFF_ROLES = (SystemRole.ADMIN.value, SystemRole.SUPER_ADMIN.value)
+
+
+@router.get("/summary", response_model=AttendanceSummaryOut)
+def attendance_summary(
+    day: str | None = Query(default=None, alias="date", description="YYYY-MM-DD; default today (firm timezone)"),
+    admin: User = Depends(_ADMIN),
+    db: Session = Depends(get_db),
+) -> AttendanceSummaryOut:
+    """Admin only (same guard and firm scope as GET /attendance): one day's totals.
+
+    Total Staff = the firm's active accounts (is_active, i.e. able to log in) whose
+    system role is not admin -- so the Company Admin is left out, while every staff
+    role, delivery partners included, counts. Inactive / deactivated staff are not
+    counted. Attended = distinct counted staff with a login (office_check_in) that
+    day; Not Attended = Total - Attended; Percentage = Attended / Total x 100, rounded
+    to 2 decimals, 0 when Total is 0."""
+    if day:
+        try:
+            target_day = date.fromisoformat(day)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="date must be YYYY-MM-DD")
+    else:
+        target_day = business_time.today(business_time.org_timezone(db, admin.organization_id))
+
+    staff = [
+        u for u in db.query(User)
+        .filter(User.organization_id == admin.organization_id, User.is_active.is_(True))
+        .order_by(User.name, User.id)
+        if u.effective_system_role not in _NOT_STAFF_ROLES
+    ]
+    staff_ids = {u.id for u in staff}
+    rows = {
+        r.user_id: r
+        for r in db.query(Attendance).filter(
+            Attendance.organization_id == admin.organization_id,
+            Attendance.day == target_day,
+            Attendance.office_check_in.isnot(None),
+        )
+        if r.user_id in staff_ids
+    }
+
+    def _entry(u: User) -> AttendanceSummaryStaff:
+        row = rows.get(u.id)
+        return AttendanceSummaryStaff(
+            id=u.id, name=u.name, employee_id=u.employee_id,
+            login=row.office_check_in if row else None,
+            logout=row.final_check_out if row else None,
+        )
+
+    total = len(staff)
+    attended = len(rows)
+    return AttendanceSummaryOut(
+        date=target_day,
+        total_staff=total,
+        attended=attended,
+        not_attended=max(total - attended, 0),
+        attendance_percentage=round(attended / total * 100, 2) if total else 0.0,
+        attended_staff=[_entry(u) for u in staff if u.id in rows],
+        not_attended_staff=[_entry(u) for u in staff if u.id not in rows],
+    )
 
 
 # ------------------------------ Admin corrections ------------------------------

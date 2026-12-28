@@ -80,6 +80,7 @@ from app.models.vehicle_stock import (
     VehicleReconciliationItem,
     VehicleStockReconciliation,
 )
+from app.models.vehicle_loading_closure import VehicleLoadingClosure
 from app.models.warehouse import (
     RESERVATION_STATUSES,
     StockReservation,
@@ -133,6 +134,7 @@ __all__ = [
     "FollowUp",
     "VehicleStockReconciliation",
     "VehicleReconciliationItem",
+    "VehicleLoadingClosure",
     "ActivityLog",
     "Vehicle",
     "VehicleAssignmentHistory",

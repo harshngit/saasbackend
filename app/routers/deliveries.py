@@ -2576,6 +2576,44 @@ def get_delivery_details(
     }
 
 
+def _count_delivered_on_vehicle(db: Session, org_id: str, order: SalesOrder, targets: dict[str, float]) -> None:
+    """A vehicle-stock order handed over through PATCH /deliveries/{id}/status: raise each
+    order line's delivered_quantity to its target (delivered so far) and count only the
+    increase on the driver's active run -- so a repeated "Delivered", or a "Delivered" after
+    a "Partial", never counts the same units twice. Never more than is left on the run's
+    line. Lines without a target are left alone."""
+    if order.source != "delivery_vehicle" or not order.assigned_delivery_partner_id or not targets:
+        return
+    loading = (
+        db.query(VehicleLoading)
+        .filter(
+            VehicleLoading.delivery_partner_id == order.assigned_delivery_partner_id,
+            VehicleLoading.organization_id == org_id,
+            VehicleLoading.status == "active",
+        )
+        .first()
+    )
+    for item in order.items:
+        if item.id not in targets:
+            continue
+        target = min(float(targets[item.id]), float(item.quantity or 0))
+        increase = round(target - float(item.delivered_quantity or 0), 3)
+        if increase <= 0:
+            continue
+        item.delivered_quantity = target
+        if loading is None:
+            continue
+        match = next(
+            (x for x in loading.items if x.product_id == item.product_id and x.variant_id == item.variant_id),
+            None,
+        )
+        if match is None:
+            continue
+        room = max((match.loaded_qty or 0) + (match.extra_qty or 0) - (match.delivered_qty or 0)
+                   - (match.returned_qty or 0), 0)
+        match.delivered_qty = (match.delivered_qty or 0) + min(int(round(increase)), room)
+
+
 @router.patch("/{id}/status")
 def update_delivery_status(
     id: str,
@@ -2601,6 +2639,15 @@ def update_delivery_status(
     # Deliver outcome mapping
     # choices: Delivered | Partial | Failed | Rescheduled
     previous_order_status = order.status
+    partial_targets: dict[str, float] = {}
+    if payload.status == "Partial" and payload.items:
+        lines = {item.id: item for item in order.items}
+        for line in payload.items:
+            item = lines.get(line.order_item_id)
+            if item is None:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail=f"order_item_id {line.order_item_id} is not on this order")
+            partial_targets[item.id] = min(float(line.delivered_quantity), float(item.quantity or 0))
     if payload.status == "Delivered":
         order.fulfilment_status = "delivered"
         order.status = "completed"
@@ -2608,58 +2655,18 @@ def update_delivery_status(
         from app.services import whatsapp_service
         whatsapp_service.queue_invoice(db, order)
         
-        # If source is vehicle stock, increment driver's loading delivered_qty
-        if order.source == "delivery_vehicle" and order.assigned_delivery_partner_id:
-            loading = (
-                db.query(VehicleLoading)
-                .filter(
-                    VehicleLoading.delivery_partner_id == order.assigned_delivery_partner_id,
-                    VehicleLoading.organization_id == org_id,
-                    VehicleLoading.status == "active",
-                )
-                .first()
-            )
-            if loading:
-                for item in order.items:
-                    match = next(
-                        (
-                            x
-                            for x in loading.items
-                            if x.product_id == item.product_id and x.variant_id == item.variant_id
-                        ),
-                        None,
-                    )
-                    if match:
-                        match.delivered_qty += item.quantity
+        # If source is vehicle stock, count what was handed over on the driver's run --
+        # only what is not counted yet (see _count_delivered_on_vehicle).
+        _count_delivered_on_vehicle(db, org_id, order, {item.id: item.quantity for item in order.items})
 
     elif payload.status == "Partial":
         order.fulfilment_status = "partially_delivered"
         order.status = "processing"
         order.reject_reason = payload.reason
         
-        # Assume order items were partially delivered
-        if order.source == "delivery_vehicle" and order.assigned_delivery_partner_id:
-            loading = (
-                db.query(VehicleLoading)
-                .filter(
-                    VehicleLoading.delivery_partner_id == order.assigned_delivery_partner_id,
-                    VehicleLoading.organization_id == org_id,
-                    VehicleLoading.status == "active",
-                )
-                .first()
-            )
-            if loading:
-                for item in order.items:
-                    match = next(
-                        (
-                            x
-                            for x in loading.items
-                            if x.product_id == item.product_id and x.variant_id == item.variant_id
-                        ),
-                        None,
-                    )
-                    if match:
-                        match.delivered_qty += item.quantity
+        # Only the quantities the app reports (`items`: delivered so far per line). Without
+        # them nothing is counted on the vehicle -- it used to count every whole line.
+        _count_delivered_on_vehicle(db, org_id, order, partial_targets)
 
     elif payload.status == "Failed":
         order.fulfilment_status = "failed"
@@ -2690,7 +2697,12 @@ def update_delivery_status(
             if delivery_status in ("delivered", "partially_delivered"):
                 delivery.confirmed_at = delivery.confirmed_at or datetime.now(timezone.utc)
                 for line in delivery.items:
-                    if not line.delivered_quantity:
+                    if delivery_status == "partially_delivered":
+                        # Partial: what the app reported for the line, never the whole line.
+                        if line.order_item_id in partial_targets:
+                            line.delivered_quantity = min(partial_targets[line.order_item_id],
+                                                          float(line.planned_quantity or 0))
+                    elif not line.delivered_quantity:
                         line.delivered_quantity = line.planned_quantity
             if delivery_status == "failed":
                 delivery.failure_reason = payload.reason or delivery.failure_reason
@@ -2797,3 +2809,102 @@ def get_delivery_receipt(
 
 
 
+
+
+# ------------------------------- Payment not completed -------------------------------
+
+from app.models import DeliveryHistory, WhatsAppMessage  # noqa: E402
+from app.schemas.delivery import PaymentNotCompletedBody, PaymentNotCompletedOut  # noqa: E402
+from app.services import whatsapp_service  # noqa: E402
+
+PAYMENT_NOT_COMPLETED_EVENT = "payment_not_completed"
+_BILL_DELIVERED_STATES = ("delivered", "partially_delivered")
+
+
+def _bill_message(db: Session, delivery: Delivery) -> WhatsAppMessage | None:
+    if not whatsapp_service.log_available(db):
+        return None
+    return (db.query(WhatsAppMessage)
+            .filter(WhatsAppMessage.organization_id == delivery.organization_id,
+                    WhatsAppMessage.order_id == delivery.sales_order_id,
+                    WhatsAppMessage.kind == "bill", WhatsAppMessage.payment_id == delivery.id)
+            .order_by(WhatsAppMessage.created_at.desc()).first())
+
+
+@router.post("/{delivery_id}/payment-not-completed", response_model=PaymentNotCompletedOut)
+def payment_not_completed(
+    delivery_id: str,
+    payload: PaymentNotCompletedBody | None = None,
+    user: User = Depends(_edit),
+    _unlocked: User = Depends(require_unlocked_org),
+    db: Session = Depends(get_db),
+) -> PaymentNotCompletedOut:
+    """Delivery app: the goods were delivered but the customer paid nothing.
+
+    Records the outcome on the delivery's timeline (event `payment_not_completed`) and sends
+    the customer a BILL PDF on WhatsApp (total amount and balance due; nothing paid). No
+    receipt, customer payment, collection or journal entry is created.
+
+    Only on a delivery that is yours (a delivery partner reaches only their own; 404
+    otherwise), once it is `delivered` / `partially_delivered`, nothing was collected on
+    it, and the order still has a balance due:
+      409 {"code": "NOT_DELIVERED"}      confirm the delivery first
+      409 {"code": "PAYMENT_COLLECTED"}  a payment was collected on this delivery
+      409 {"code": "NOTHING_DUE"}        the order has no balance due
+    Calling it again (retry / double tap) changes nothing, sends nothing more and returns
+    the first result with `already_recorded: true`. A WhatsApp problem (template not set,
+    send failed) never fails this call: the message row says `skipped` / `failed`.
+    """
+    delivery = _owned_delivery(db, delivery_id, user)
+    # Serialize taps on the same delivery (Postgres); the event check below is the guard.
+    db.query(Delivery.id).filter(Delivery.id == delivery.id).with_for_update().first()
+    order = db.get(SalesOrder, delivery.sales_order_id) if delivery.sales_order_id else None
+    if order is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail={"code": "NOT_DELIVERED", "message": "This delivery has no order."})
+    total, balance = whatsapp_service.bill_figures(db, order)
+    number = whatsapp_service.bill_number(db, order)
+
+    previous = (db.query(DeliveryHistory)
+                .filter(DeliveryHistory.organization_id == delivery.organization_id,
+                        DeliveryHistory.delivery_id == delivery.id,
+                        DeliveryHistory.event_type == PAYMENT_NOT_COMPLETED_EVENT)
+                .order_by(DeliveryHistory.created_at).first())
+    if previous is not None:
+        meta = previous.event_metadata or {}
+        return PaymentNotCompletedOut(
+            delivery_id=delivery.id, order_id=order.id, order_number=order.order_number,
+            bill_number=meta.get("bill_number") or number,
+            total_amount=meta.get("total_amount", total), balance_due=meta.get("balance_due", balance),
+            recorded_at=previous.created_at, already_recorded=True, whatsapp_message=_bill_message(db, delivery),
+        )
+
+    if delivery.status not in _BILL_DELIVERED_STATES:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+            "code": "NOT_DELIVERED", "message": "Confirm the delivery before marking the payment not completed."})
+    collected = db.query(func.coalesce(func.sum(DeliveryCollection.amount), 0.0)).filter(
+        DeliveryCollection.organization_id == delivery.organization_id,
+        DeliveryCollection.delivery_id == delivery.id,
+        DeliveryCollection.reconciliation_status != "voided",
+    ).scalar() or 0.0
+    if float(collected) > 0.009:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+            "code": "PAYMENT_COLLECTED", "message": "A payment was collected on this delivery."})
+    if balance <= 0.009:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+            "code": "NOTHING_DUE", "message": "This order has no balance due."})
+
+    event = delivery_service.record_history(
+        db, delivery, PAYMENT_NOT_COMPLETED_EVENT, actor=user,
+        previous_status=delivery.status, new_status=delivery.status,
+        notes=(payload.note if payload else None) or "Payment not completed",
+        metadata={"bill_number": number, "total_amount": total, "balance_due": balance},
+    )
+    whatsapp_service.queue_bill(db, delivery)
+    db.commit()  # the bill goes out after this commit, off the request thread
+    db.refresh(event)
+    return PaymentNotCompletedOut(
+        delivery_id=delivery.id, order_id=order.id, order_number=order.order_number, bill_number=number,
+        total_amount=total, balance_due=balance, recorded_at=event.created_at,
+        whatsapp_message=_bill_message(db, delivery),
+    )
