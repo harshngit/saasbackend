@@ -406,4 +406,6 @@ class EmployeeProfileOut(BaseModel):
     system_preferences: SystemPreferences
 
     is_active: bool = True
+    last_login_at: datetime | None = Field(
+        default=None, description="Last successful sign-in (UTC); null if never")
     created_at: datetime

@@ -253,6 +253,8 @@ class StaffOverviewOut(BaseModel):
         default=None,
         description="From the role. Switch the page layout on this, not on the role name")
     role: RoleBadge | None = None
+    last_login_at: datetime | None = Field(
+        default=None, description="Last successful sign-in (UTC); null if never")
 
     period: PeriodName = Field(description="today | week | month (custom when dates were sent)")
     period_from: str = Field(description="First day the figures cover, YYYY-MM-DD")

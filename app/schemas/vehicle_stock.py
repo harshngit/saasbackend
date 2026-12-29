@@ -129,6 +129,15 @@ class VehicleClosureOut(BaseModel):
     reviewed_at: datetime | None = None
     review_note: str | None = None
     rejection_reason: str | None = None
+    review_history: list[dict] = Field(
+        default_factory=list,
+        description="Earlier rejected submissions of this run, oldest first: {items, note, "
+                    "submitted_by_id, submitted_at, reviewed_by_id, reviewed_at, rejection_reason}")
+
+    @field_validator("review_history", mode="before")
+    @classmethod
+    def _history_list(cls, v):  # noqa: ANN001, ANN206
+        return v or []
 
 
 class VehicleLoadingOut(BaseModel):
