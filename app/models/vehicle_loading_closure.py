@@ -3,8 +3,10 @@
 A run is never closed by the partner alone: the end-of-day return is a *submission*
 (run status pending_approval) that an Admin or Accountant approves -- the run closes and
 the returned quantities go back into warehouse stock -- or rejects -- the run is active
-again and can be corrected and resubmitted. One row per submission, newest last; `items`
-keeps the quantities as submitted, so a rejected submission stays on record.
+again and can be corrected and resubmitted. One row per run: a resubmission after a
+reject reuses that row (back to pending with the new figures) and first copies the
+rejected submission -- its items, note, reviewer and reason -- into `review_history`, so
+a rejection stays on record. (Rows from before that change: a run may still have several.)
 
 status: pending_approval | approved | rejected
 """
@@ -60,6 +62,9 @@ class VehicleLoadingClosure(Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     review_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
     rejection_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Earlier rejected submissions of this run, oldest first: [{items, note, submitted_by_id,
+    # submitted_at, reviewed_by_id, reviewed_at, rejection_reason}]. NULL / [] = none.
+    review_history: Mapped[list | None] = mapped_column(JSON, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(

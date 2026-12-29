@@ -142,5 +142,6 @@ def build_profile(db: Session, user) -> EmployeeProfileOut:
         login_security=LoginSecurityOut(username=user.username),
         documents=documents_section(user),
         is_active=user.is_active,
+        last_login_at=user.last_login,
         created_at=user.created_at,
     )

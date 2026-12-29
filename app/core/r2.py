@@ -23,6 +23,40 @@ _client_lock = threading.Lock()
 _client = None
 
 
+class StorageUnavailable(Exception):
+    """R2 could not be reached or refused the request. `reason` is the S3 error code
+    (AccessDenied, NoSuchBucket, InvalidAccessKeyId, SignatureDoesNotMatch, ...) or the
+    exception class name -- never a credential."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _reason(exc: Exception) -> str:
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        code = (response.get("Error") or {}).get("Code")
+        if code:
+            return str(code)
+    return type(exc).__name__
+
+
+def _client_config():
+    """SigV4 (R2 refuses anything else), short timeouts so a bad endpoint fails fast
+    instead of hanging the request, and checksums only when required: botocore 1.36+
+    otherwise adds CRC32 checksum headers to every PutObject."""
+    from botocore.config import Config
+
+    base = dict(signature_version="s3v4", connect_timeout=5, read_timeout=30,
+                retries={"max_attempts": 2, "mode": "standard"})
+    try:
+        return Config(**base, request_checksum_calculation="when_required",
+                      response_checksum_validation="when_required")
+    except TypeError:  # botocore older than 1.36: no such options (and no such default)
+        return Config(**base)
+
+
 def _get_client():
     """The shared boto3 S3 client, pointed at this account's R2 endpoint.
 
@@ -44,6 +78,7 @@ def _get_client():
                 region_name="auto",
                 aws_access_key_id=settings.r2_access_key_id,
                 aws_secret_access_key=settings.r2_secret_access_key,
+                config=_client_config(),
             )
     return _client
 
@@ -55,16 +90,20 @@ def object_key(organization_id: str | None, stored_file_id: str) -> str:
 
 
 def put_object(key: str, data: bytes, content_type: str) -> None:
-    """Upload bytes to R2 under `key`. Raises on failure — callers must not
+    """Upload bytes to R2 under `key`. Raises StorageUnavailable on failure — callers must not
     create/keep a StoredFile row claiming an object exists if this raises."""
     from app.core.config import settings
 
-    _get_client().put_object(
-        Bucket=settings.r2_bucket_name,
-        Key=key,
-        Body=data,
-        ContentType=content_type or "application/octet-stream",
-    )
+    try:
+        _get_client().put_object(
+            Bucket=settings.r2_bucket_name,
+            Key=key,
+            Body=data,
+            ContentType=content_type or "application/octet-stream",
+        )
+    except Exception as exc:  # noqa: BLE001 -- any boto/network error
+        logger.error("R2 put_object failed for key=%s: %s", key, _reason(exc))
+        raise StorageUnavailable(_reason(exc)) from exc
 
 
 def head_object(key: str) -> dict | None:
@@ -106,9 +145,13 @@ def presigned_get_url(
         params["ResponseContentType"] = content_type
     if content_disposition:
         params["ResponseContentDisposition"] = content_disposition
-    return _get_client().generate_presigned_url(
-        "get_object", Params=params, ExpiresIn=expires_in
-    )
+    try:
+        return _get_client().generate_presigned_url(
+            "get_object", Params=params, ExpiresIn=expires_in
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.error("R2 presign failed for key=%s: %s", key, _reason(exc))
+        raise StorageUnavailable(_reason(exc)) from exc
 
 
 def delete_object(key: str) -> bool:

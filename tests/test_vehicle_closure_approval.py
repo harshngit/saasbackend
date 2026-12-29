@@ -235,7 +235,9 @@ def test_rejection_reopens_and_allows_resubmission(f):
     assert _approve(f, run).status_code == 200
     assert _on_hand(f, "A") == a0 + 5
     hist = c.get(f"/vehicle-stock/{run}/closures", headers=f["h"]["dp"])
-    assert hist.status_code == 200 and [x["status"] for x in hist.json()] == ["approved", "rejected"]
+    # One reconciliation record per run: the rejected submission lives in its review_history.
+    assert hist.status_code == 200 and [x["status"] for x in hist.json()] == ["approved"]
+    assert [h["rejection_reason"] for h in hist.json()[0]["review_history"]] == ["Physical count is 5"]
 
 
 # ------------------------------------------------------------------ previous days

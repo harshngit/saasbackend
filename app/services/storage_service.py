@@ -421,9 +421,10 @@ def reconcile_legacy_files(
         elif f.storage_key:
             try:
                 from app.core import r2
-                client = r2.s3_client()
-                if client and r2.BUCKET_NAME:
-                    resp = client.head_object(Bucket=r2.BUCKET_NAME, Key=f.storage_key)
+                from app.core.config import settings
+                # (r2 has no s3_client()/BUCKET_NAME: this used to fail on every row.)
+                resp = r2.head_object(f.storage_key) if settings.r2_configured else None
+                if resp:
                     recovered_size = resp.get("ContentLength", 0)
                     if recovered_size > 0:
                         f.size = recovered_size
