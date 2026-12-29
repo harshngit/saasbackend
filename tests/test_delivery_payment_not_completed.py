@@ -189,10 +189,16 @@ def test_bill_variable_order_total_and_balance_differ(wa):
     without the rupee sign (the template has its own)."""
     f = _firm()
     partner = _partner(f)
-    order, delivery_id = _delivered(f, partner)
+    order, delivery_id = _delivered(f, partner, confirm=False)
     pay = client.post(f"/orders/{order['id']}/payments", json={"amount": 500, "payment_method": "cash"},
                       headers=f["h"])
     assert pay.status_code == 200, pay.text  # paid earlier on the order, nothing on this delivery
+    # Confirm now: something was paid on the order, so no automatic bill -- the action sends it.
+    with SessionLocal() as db:
+        line = db.get(Delivery, delivery_id).items[0].id
+    assert client.post(f"/deliveries/{delivery_id}/confirm", json={"items": [
+        {"delivery_item_id": line, "delivered_quantity": 2}]}, headers=partner["h"]).status_code == 200
+    assert _bill_calls(wa) == []
     r = _act(delivery_id, partner["h"])
     assert r.status_code == 200, r.text
     assert r.json()["total_amount"] == 2000 and r.json()["balance_due"] == 1500
@@ -253,14 +259,14 @@ def test_another_partners_delivery_is_rejected(wa):
     assert _act(delivery_id, other["h"]).status_code == 404
     other_firm = _firm()
     assert _act(delivery_id, other_firm["h"]).status_code == 404
-    assert _bill_calls(wa) == []
+    assert len(_bill_calls(wa)) == 1   # only the automatic bill of the confirm, none from the refused calls
 
 
 def test_empty_template_skips_the_send_but_succeeds(wa):
     f = _firm()
     partner = _partner(f)
-    order, delivery_id = _delivered(f, partner)
     with patch.object(settings, "msg91_wa_bill_template", ""):
+        order, delivery_id = _delivered(f, partner)   # the automatic bill is skipped too
         r = _act(delivery_id, partner["h"])
     assert r.status_code == 200, r.text
     assert r.json()["whatsapp_message"]["status"] == "skipped"
@@ -272,8 +278,8 @@ def test_empty_template_skips_the_send_but_succeeds(wa):
 def test_provider_failure_still_succeeds(wa):
     f = _firm()
     partner = _partner(f)
-    order, delivery_id = _delivered(f, partner)
     wa.side_effect = whatsapp_service.http_requests.RequestException("down")
+    order, delivery_id = _delivered(f, partner)       # the automatic bill fails too
     r = _act(delivery_id, partner["h"])
     assert r.status_code == 200, r.text
     assert r.json()["whatsapp_message"]["status"] == "failed"
@@ -282,8 +288,8 @@ def test_provider_failure_still_succeeds(wa):
 def test_whatsapp_off_records_skipped(wa):
     f = _firm()
     partner = _partner(f)
-    order, delivery_id = _delivered(f, partner)
     with patch.object(settings, "whatsapp_enabled", False):
+        order, delivery_id = _delivered(f, partner)   # the automatic bill is skipped too
         r = _act(delivery_id, partner["h"])
     assert r.status_code == 200, r.text
     rows = _bills(order["id"])

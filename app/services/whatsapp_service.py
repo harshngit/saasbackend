@@ -4,6 +4,11 @@ When they go out:
 - Receipt (automatic): for every payment recorded against an order (payment_service.record -- every
   route that takes a payment goes through it). A partial payment gets a "Partially Paid"
   receipt; the payment that settles the order gets a "Fully Paid" one.
+- Bill ("PAYMENT NOT COMPLETED"), automatic: when a delivery is confirmed delivered or
+  partially delivered, nothing was collected on it, nothing has been paid on the order and
+  a balance is due (checked after the confirm commits). At most once per delivery, shared
+  with POST /deliveries/{id}/payment-not-completed. Manual: POST /orders/{id}/whatsapp/bill
+  (also /orders/{id}/send-bill) always sends again.
 - Invoice: only when a user presses Send (POST /orders/{id}/whatsapp/invoice or
   POST /delivery/orders/{id}/whatsapp/invoice), default the order's latest invoice.
   The automatic send below runs only when WHATSAPP_AUTO_SEND_INVOICES is on (default off):
@@ -32,6 +37,7 @@ are never logged or returned.
 from __future__ import annotations
 
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -147,6 +153,73 @@ def queue_bill(db: Session, delivery) -> None:  # noqa: ANN001
     _queue(db).append(("bill", delivery.organization_id, delivery.sales_order_id, delivery.id, None))
 
 
+def queue_auto_bill(db: Session, delivery) -> None:  # noqa: ANN001
+    """A delivery was just confirmed delivered / partially delivered: once the transaction
+    commits, send the bill if the customer paid nothing and a balance is due (decided then,
+    so a collection taken in the same request counts)."""
+    if delivery is None or not delivery.sales_order_id:
+        return
+    _queue(db).append(("auto_bill", delivery.organization_id, delivery.sales_order_id, delivery.id, None))
+
+
+# Bills of one delivery are decided and sent one at a time in this process, so a double
+# confirm (two commits close together) cannot send two bills.
+_bill_locks: dict[str, threading.Lock] = {}
+_bill_locks_guard = threading.Lock()
+
+
+def _bill_lock(delivery_id: str) -> threading.Lock:
+    with _bill_locks_guard:
+        return _bill_locks.setdefault(delivery_id, threading.Lock())
+
+
+BILL_DELIVERED_STATES = ("delivered", "partially_delivered")
+
+
+def auto_bill_skip_reason(db: Session, order, delivery) -> str | None:  # noqa: ANN001
+    """None when the automatic bill applies to this delivery, else why not."""
+    from app.models import DeliveryCollection
+    if delivery is None or order is None or delivery.status not in BILL_DELIVERED_STATES:
+        return "not delivered"
+    collected = db.query(func.coalesce(func.sum(DeliveryCollection.amount), 0.0)).filter(
+        DeliveryCollection.organization_id == delivery.organization_id,
+        DeliveryCollection.delivery_id == delivery.id,
+        DeliveryCollection.reconciliation_status != "voided",
+    ).scalar() or 0.0
+    if float(collected) > 0.009:
+        return "collected on the delivery"
+    if _paid(db, order) > 0.009:
+        return "something was paid on the order"
+    if bill_figures(db, order)[1] <= 0.009:
+        return "nothing due"
+    return None
+
+
+def _auto_bill(db: Session, org_id: str, order_id: str, delivery_id: str) -> None:
+    with _bill_lock(delivery_id):
+        prev = getattr(_held, "delivery", None)
+        _held.delivery = delivery_id   # send() below sees the lock is already ours
+        try:
+            _auto_bill_locked(db, org_id, order_id, delivery_id)
+        finally:
+            _held.delivery = prev
+
+
+def _auto_bill_locked(db: Session, org_id: str, order_id: str, delivery_id: str) -> None:
+    from app.models import Delivery, SalesOrder
+    order = db.get(SalesOrder, order_id)
+    delivery = db.get(Delivery, delivery_id)
+    if order is None or order.organization_id != org_id:
+        return
+    if auto_bill_skip_reason(db, order, delivery) is not None:
+        return
+    reason = unavailable_reason(db, org_id)
+    if reason:
+        _note_bill_skipped(db, org_id, order_id, delivery_id, reason, None)
+        return
+    send(db, "bill", org_id, order_id, delivery_id, trigger="auto")
+
+
 @event.listens_for(Session, "after_commit")
 def _dispatch_after_commit(session: Session) -> None:
     if session.in_nested_transaction():
@@ -183,6 +256,9 @@ def _auto_send(kind: str, org_id: str, order_id: str, payment_id: str | None, re
 
     try:
         with SessionLocal() as db:
+            if kind == "auto_bill":
+                _auto_bill(db, org_id, order_id, payment_id)
+                return
             reason = unavailable_reason(db, org_id)
             if kind == "bill" and reason:
                 _note_bill_skipped(db, org_id, order_id, payment_id, reason, requested_by)
@@ -199,6 +275,33 @@ def _auto_send(kind: str, org_id: str, order_id: str, payment_id: str | None, re
             send(db, kind, org_id, order_id, payment_id, trigger="auto", requested_by=requested_by)
     except Exception:  # noqa: BLE001 -- a background send must never raise into the pool
         logger.exception("WhatsApp %s for order %s failed unexpectedly", kind, order_id)
+        if kind in ("bill", "auto_bill"):
+            _note_bill_failed(org_id, order_id, payment_id)
+
+
+def _note_bill_failed(org_id: str, order_id: str, delivery_id: str | None) -> None:
+    """Best effort: leave a "failed" bill row when the automatic bill crashed, so the order
+    screen shows it (and the automatic bill is not tried again for this delivery)."""
+    from app.core.database import SessionLocal
+    from app.models import SalesOrder, WhatsAppMessage
+    try:
+        with SessionLocal() as db:
+            if not log_available(db):
+                return
+            exists = db.query(WhatsAppMessage.id).filter(
+                WhatsAppMessage.order_id == order_id, WhatsAppMessage.kind == "bill",
+                WhatsAppMessage.trigger == "auto", WhatsAppMessage.payment_id == delivery_id).first()
+            order = db.get(SalesOrder, order_id)
+            if exists is not None or order is None:
+                return
+            db.add(WhatsAppMessage(
+                organization_id=org_id, order_id=order_id, payment_id=delivery_id, customer_id=order.customer_id,
+                kind="bill", trigger="auto", template=settings.msg91_wa_bill_template.strip(),
+                to_phone=_customer_phone(order.customer), status="failed", error=DOCUMENT_FAILED,
+            ))
+            db.commit()
+    except Exception:  # noqa: BLE001
+        logger.warning("Could not record the failed bill for order %s", order_id)
 
 
 def _sendable_invoices(db: Session, org_id: str, order_id: str) -> list:
@@ -284,6 +387,30 @@ def send(db: Session, kind: str, org_id: str, order_id: str, payment_id: str | N
     kind "receipt": payment_id is the payment. kind "invoice": payment_id is the invoice.
     An automatic send is done at most once per payment / per invoice; a manual send (re-send
     from the order screen) always makes a new attempt."""
+    if kind == "bill" and trigger == "auto" and payment_id:
+        lock = _bill_lock(payment_id)
+        if not lock.acquire(blocking=False):
+            # Re-entered from _auto_bill (which holds it) or another worker is on it: wait.
+            if getattr(_held, "delivery", None) != payment_id:
+                lock.acquire()
+            else:
+                lock = None
+        try:
+            prev = getattr(_held, "delivery", None)
+            _held.delivery = payment_id
+            return _send(db, kind, org_id, order_id, payment_id, trigger, requested_by)
+        finally:
+            _held.delivery = prev
+            if lock is not None:
+                lock.release()
+    return _send(db, kind, org_id, order_id, payment_id, trigger, requested_by)
+
+
+_held = threading.local()
+
+
+def _send(db: Session, kind: str, org_id: str, order_id: str, payment_id: str | None,
+          trigger: str, requested_by: str | None):  # noqa: ANN202
     from app.models import CustomerPayment, Delivery, Invoice, SalesOrder, WhatsAppMessage
 
     if trigger == "auto":
@@ -302,7 +429,9 @@ def send(db: Session, kind: str, org_id: str, order_id: str, payment_id: str | N
     payment = invoice = delivery = None
     if kind == "bill":
         delivery = db.get(Delivery, payment_id) if payment_id else None
-        if delivery is None or delivery.sales_order_id != order.id or delivery.organization_id != org_id:
+        if delivery is None and not (trigger == "manual" and payment_id is None):
+            return None   # a manual bill may name no delivery (an order never delivered here)
+        if delivery is not None and (delivery.sales_order_id != order.id or delivery.organization_id != org_id):
             return None
     elif kind == "receipt":
         payment = db.get(CustomerPayment, payment_id) if payment_id else None
@@ -652,8 +781,9 @@ def build_bill(db: Session, order, delivery) -> tuple[dict, dict, str]:  # noqa:
     total, balance = bill_figures(db, order)
     number = bill_number(db, order)
     values = _common(db, order)
+    moment = delivery.confirmed_at if delivery is not None else None
     values.update(bill_number=number, balance_due=_amount_text(balance), amount=_amount_text(balance),
-                  delivery_date=_local(db, order.organization_id, delivery.confirmed_at).strftime("%d %b %Y"))
+                  delivery_date=_local(db, order.organization_id, moment).strftime("%d %b %Y"))
     doc = {
         "title": "BILL",
         "store_name": None,
@@ -663,7 +793,7 @@ def build_bill(db: Session, order, delivery) -> tuple[dict, dict, str]:  # noqa:
         "headline_tone": "amber",
         "info_rows": [
             ("doc", "Order ID", order.order_number),
-            ("calendar", "Date & Time", _when(db, order.organization_id, delivery.confirmed_at)),
+            ("calendar", "Date & Time", _when(db, order.organization_id, moment)),
             ("wallet", "Bill No.", number),
         ],
         "items": _items(db, order),
@@ -687,5 +817,5 @@ def require_available(db: Session, org_id: str) -> None:
 
 __all__ = [
     "BODY_VALUES", "bill_figures", "bill_number", "build_bill", "build_invoice", "build_receipt",
-    "latest_invoice", "log_available", "queue_bill", "queue_invoice", "queue_receipt", "require_available", "send", "unavailable_reason",
+    "auto_bill_skip_reason", "latest_invoice", "log_available", "queue_auto_bill", "queue_bill", "queue_invoice", "queue_receipt", "require_available", "send", "unavailable_reason",
 ]

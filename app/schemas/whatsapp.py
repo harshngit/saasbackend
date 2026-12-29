@@ -57,3 +57,7 @@ class WhatsAppReceiptSend(BaseModel):
 
 class WhatsAppInvoiceSend(BaseModel):
     invoice_id: str | None = None   # omit for the order's latest invoice
+
+
+class WhatsAppBillSend(BaseModel):
+    delivery_id: str | None = None   # omit for the order's latest delivered delivery (or none)

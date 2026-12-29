@@ -312,8 +312,9 @@ def test_manual_invoice_resend_and_errors(wa):
     st = client.get(f"/orders/{order['id']}/whatsapp", headers=f["h"]).json()
     assert [m["kind"] for m in st["messages"]] == ["invoice", "invoice"]
     assert all(m["invoice_id"] == invoice.id for m in st["messages"])
-    # The bill endpoints are gone.
-    assert client.post(f"/orders/{order['id']}/whatsapp/bill", headers=f["h"]).status_code in (404, 405)
+    # The manual Send Bill is back (client points 2026-12-29, see test_auto_bill_and_send_bill);
+    # the order bill PDF route stays gone.
+    assert client.post(f"/orders/{order['id']}/whatsapp/bill", headers=f["h"]).status_code in (200, 409, 422)
     assert client.get(f"/orders/{order['id']}/bill/pdf", headers=f["h"]).status_code in (404, 405)
 
 

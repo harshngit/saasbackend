@@ -1355,6 +1355,10 @@ def confirm(
         order = db.get(SalesOrder, delivery.sales_order_id) if delivery.sales_order_id else None
         if order is not None:
             _settle_order_fulfilment(db, order, actor_id=user.id)
+            # Unpaid with a balance due: the BILL goes out on WhatsApp after the commit
+            # (decided then; at most once per delivery; never fails or slows the confirm).
+            from app.services import whatsapp_service
+            whatsapp_service.queue_auto_bill(db, delivery)
 
     with perf.stage("history_events"):
         record_history(
