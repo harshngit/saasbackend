@@ -316,6 +316,22 @@ def load_vehicle(
     return loading
 
 
+@router.get("/current", response_model=VehicleLoadingOut)
+def get_my_current_stock(
+    delivery_partner_id: str | None = Query(
+        default=None,
+        description="Whose run. Left out: the caller's own. A Delivery Partner (own scope) may "
+                    "only name themselves; another id reads as 404."),
+    user: User = Depends(_view),
+    db: Session = Depends(get_db),
+) -> VehicleLoading:
+    """The caller's open run (or the named partner's): the same answer as
+    GET /vehicle-stock/current/{delivery_partner_id}, including a run an Admin loaded for
+    the partner. Before this route existed, /current fell through to GET /{id} with
+    id="current" and always gave 404. 404 only when there is no open run."""
+    return _current_run(db, user, delivery_partner_id or user.id)
+
+
 @router.get("/current/{delivery_partner_id}", response_model=VehicleLoadingOut)
 def get_current_stock(
     delivery_partner_id: str,
@@ -326,6 +342,10 @@ def get_current_stock(
     (`active`, or `pending_approval` while its closure waits for an Admin / Accountant, with
     approval_status "pending"). An active session from an earlier day is returned with
     `carried_over: true`. 404 only when the partner has no open run."""
+    return _current_run(db, user, delivery_partner_id)
+
+
+def _current_run(db: Session, user: User, delivery_partner_id: str) -> VehicleLoading:
     org_id = _org_id(user)
     # An "own"-scope user may only look up their own current stock — the path
     # param alone (any other partner's user id) must not grant access.

@@ -17,6 +17,9 @@
   concurrent) only the one that changed the row moves stock; the other gets 409.
 - Reject: the run is active again, returned quantities back to 0; the submission is kept
   with its quantities and the reason.
+- Resubmit after a reject: the run's closure row is reused (one record per run). The
+  rejected submission is first copied into its `review_history`, then the row is pending
+  again with the new figures.
 - A run from an earlier day can always be submitted (today's Day-End does not block it:
   nothing moves in the warehouse on submit). A run started today follows today's Day-End
   lock as before (409 DAY_END_CLOSED once that Day-End is submitted / approved).
@@ -180,13 +183,50 @@ def submit(db: Session, user: User, loading: VehicleLoading, items: list, note: 
         })
 
     loading.status = RUN_PENDING
-    db.add(VehicleLoadingClosure(
-        organization_id=org_id, loading_id=loading.id, status=CLOSURE_PENDING, items=snapshot,
-        note=(note or "").strip() or None, submitted_by_id=user.id,
-    ))
+    clean_note = (note or "").strip() or None
+    existing = _newest(db, loading.id)
+    if existing is not None and existing.status == CLOSURE_REJECTED:
+        # Resubmission after a reject: one reconciliation record per run. The rejected
+        # submission moves into review_history; the row goes back to pending with the
+        # new figures. (The run row is locked above, so two submits cannot race here.)
+        past = list(existing.review_history or [])
+        past.append({
+            "items": existing.items or [], "note": existing.note,
+            "submitted_by_id": existing.submitted_by_id,
+            "submitted_at": _iso(existing.submitted_at),
+            "reviewed_by_id": existing.reviewed_by_id,
+            "reviewed_at": _iso(existing.reviewed_at),
+            "rejection_reason": existing.rejection_reason,
+        })
+        existing.review_history = past
+        existing.status = CLOSURE_PENDING
+        existing.items = snapshot
+        existing.note = clean_note
+        existing.submitted_by_id = user.id
+        existing.submitted_at = datetime.now(timezone.utc)
+        existing.reviewed_by_id = None
+        existing.reviewed_at = None
+        existing.review_note = None
+        existing.rejection_reason = None
+    else:
+        db.add(VehicleLoadingClosure(
+            organization_id=org_id, loading_id=loading.id, status=CLOSURE_PENDING, items=snapshot,
+            note=clean_note, submitted_by_id=user.id,
+        ))
     db.commit()
     db.refresh(loading)
     return loading
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _newest(db: Session, loading_id: str) -> VehicleLoadingClosure | None:
+    return (db.query(VehicleLoadingClosure)
+            .filter(VehicleLoadingClosure.loading_id == loading_id)
+            .order_by(VehicleLoadingClosure.submitted_at.desc(), VehicleLoadingClosure.id.desc())
+            .first())
 
 
 def _pending(db: Session, loading_id: str) -> VehicleLoadingClosure | None:

@@ -14,6 +14,7 @@ from app.core.files import (
     normalize_file_url,
     safe_filename,
     save_upload,
+    storage_unavailable,
 )
 from app.models import StoredFile, User
 
@@ -117,13 +118,22 @@ def get_file(file_id: str, db: Session = Depends(get_db)) -> Response:
 
     if stored.storage_key:
         from app.core import r2
+        from app.core.config import settings
 
-        url = r2.presigned_get_url(
-            stored.storage_key,
-            content_type=stored.content_type,
-            content_disposition=content_disposition(stored.filename),
-            expires_in=3600,
-        )
+        if not settings.r2_configured:
+            # The bytes are in R2 but this server has no R2 settings: a presigned URL
+            # would point at nothing. Say so instead of redirecting to an error page.
+            logger.error("File %s is stored in R2 but R2 is not configured on this server", file_id)
+            raise storage_unavailable("R2_NOT_CONFIGURED")
+        try:
+            url = r2.presigned_get_url(
+                stored.storage_key,
+                content_type=stored.content_type,
+                content_disposition=content_disposition(stored.filename),
+                expires_in=3600,
+            )
+        except r2.StorageUnavailable as exc:
+            raise storage_unavailable(exc.reason) from exc
         return RedirectResponse(
             url=url,
             status_code=status.HTTP_302_FOUND,

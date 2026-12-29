@@ -172,6 +172,20 @@ def normalize_file_url(value: str | None) -> str | None:
     return _with_public_base(f"{FILES_PATH}/{val}")
 
 
+def storage_unavailable(reason: str | None = None) -> HTTPException:
+    """503 JSON for "file storage cannot be used right now" -- instead of a raw 500. The
+    reason is the S3 error code (e.g. AccessDenied, NoSuchBucket), never a credential."""
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={
+            "code": "FILE_STORAGE_UNAVAILABLE",
+            "message": "File storage is not available right now. Please try again later.",
+            "reason": reason,
+        },
+        headers={"X-Error-Code": "FILE_STORAGE_UNAVAILABLE"},
+    )
+
+
 def _persist(
     db: Session, org_id: str | None, filename: str, content: bytes, content_type: str,
     uploaded_by_user_id: str | None = None,
@@ -209,7 +223,10 @@ def _persist(
         from app.core import r2
 
         key = r2.object_key(org_id, stored.id)
-        r2.put_object(key, content, stored.content_type)  # raises on failure — nothing persisted below if so
+        try:
+            r2.put_object(key, content, stored.content_type)  # nothing persisted below if this fails
+        except r2.StorageUnavailable as exc:
+            raise storage_unavailable(exc.reason) from exc
         r2_uploaded_key = key
         stored.storage_key = key
         stored.data = None

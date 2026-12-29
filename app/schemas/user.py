@@ -164,6 +164,14 @@ class UserOut(BaseModel):
     phone: str | None
     phone_verified: bool = False       # signed in by an OTP texted to `phone`
     last_login: datetime | None = None
+    last_login_at: datetime | None = Field(
+        default=None, description="Last successful sign-in (UTC); null if never. Same value as last_login")
+
+    @model_validator(mode="after")
+    def _fill_last_login_at(self):  # noqa: ANN202
+        if self.last_login_at is None:
+            self.last_login_at = self.last_login
+        return self
     system_role: str | None            # super_admin / admin / staff
     role_id: str | None
     role_detail: RoleBrief | None      # the staff member's role + permissions

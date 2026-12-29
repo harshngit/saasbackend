@@ -88,6 +88,13 @@ def admin_dashboard(
     supplier_id: list[str] | None = Query(
         default=None, description=_MULTI.format(name="supplier_id") + "Narrows purchases, payables and cashflow-out"
     ),
+    delivery_partner_id: list[str] | None = Query(
+        default=None,
+        description=_MULTI.format(name="delivery_partner_id") + "Users of your firm. Narrows sales, orders, "
+        "today, delivered, collections, receivables, top customers/products, trend and recent orders to "
+        "orders with a delivery assigned to one of them (each order counted once). Purchases, payables "
+        "and stock are not narrowed; expenses are left out, as with customer_id.",
+    ),
     user: User = Depends(_firm_wide_view),
     db: Session = Depends(get_db),
 ) -> AdminDashboardOut:
@@ -97,6 +104,7 @@ def admin_dashboard(
     warehouse_ids = normalize_ids(warehouse_id)
     customer_ids = normalize_ids(customer_id)
     supplier_ids = normalize_ids(supplier_id)
+    delivery_partner_ids = normalize_ids(delivery_partner_id)
     if any(cid != org_id for cid in company_ids):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="company_id is not in your firm"
@@ -104,11 +112,13 @@ def admin_dashboard(
     _all_in_org(db, Warehouse, warehouse_ids, org_id, "warehouse_id")
     _all_in_org(db, Customer, customer_ids, org_id, "customer_id")
     _all_in_org(db, Supplier, supplier_ids, org_id, "supplier_id")
+    _all_in_org(db, User, delivery_partner_ids, org_id, "delivery_partner_id")
 
     return dashboard_service.build_admin_dashboard(
         db, org_id,
         date_from=date_from, date_to=date_to, company_ids=company_ids,
         warehouse_ids=warehouse_ids, customer_ids=customer_ids, supplier_ids=supplier_ids,
+        delivery_partner_ids=delivery_partner_ids,
     )
 
 

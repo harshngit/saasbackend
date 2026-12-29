@@ -19,7 +19,7 @@ from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, case, func, or_
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 
@@ -102,13 +102,29 @@ def _resolve_range(date_from: str | None, date_to: str | None, tz=None) -> tuple
     return start, end, df, dt
 
 
-def _sale_orders(db: Session, org_id: str, customer_ids: tuple[str, ...], company_id: str | None = None):
+def _partner_order_ids(eff_org: str, delivery_partner_ids: tuple[str, ...]):
+    """IDs of the orders with a delivery assigned to one of these people, as a subquery for
+    `SalesOrder.id IN (...)`. IN, not a join: an order with several deliveries (or several of
+    the selected people) still counts once."""
+    return select(Delivery.sales_order_id).where(
+        Delivery.organization_id == eff_org,
+        Delivery.sales_order_id.isnot(None),
+        Delivery.delivery_partner_id.in_(delivery_partner_ids),
+    )
+
+
+def _sale_orders(
+    db: Session, org_id: str, customer_ids: tuple[str, ...], company_id: str | None = None,
+    delivery_partner_ids: tuple[str, ...] = (),
+):
     eff_org = company_id if company_id else org_id
     query = db.query(SalesOrder).filter(
         SalesOrder.organization_id == eff_org, SalesOrder.status.in_(SALE_STATUSES)
     )
     if customer_ids:
         query = query.filter(SalesOrder.customer_id.in_(customer_ids))
+    if delivery_partner_ids:
+        query = query.filter(SalesOrder.id.in_(_partner_order_ids(eff_org, delivery_partner_ids)))
     return query
 
 
@@ -138,7 +154,7 @@ def _sales_total(
 
 def _sales_totals(
     db: Session, org_id: str, customer_ids: tuple[str, ...], company_id: str | None,
-    windows: list[tuple[datetime, datetime]],
+    windows: list[tuple[datetime, datetime]], delivery_partner_ids: tuple[str, ...] = (),
 ) -> list[float]:
     """_sales_total for several windows in one query: one conditional SUM per window."""
     sums = [
@@ -147,7 +163,7 @@ def _sales_totals(
         for df, dt in windows
     ]
     row = (
-        _sale_orders(db, org_id, customer_ids, company_id)
+        _sale_orders(db, org_id, customer_ids, company_id, delivery_partner_ids)
         .filter(SalesOrder.created_at >= min(w[0] for w in windows),
                 SalesOrder.created_at <= max(w[1] for w in windows))
         .with_entities(*sums)
@@ -235,7 +251,7 @@ def _orders(
 def _cashflow(
     db: Session, org_id: str, start: date, end: date, df: datetime, dt: datetime,
     customer_ids: tuple[str, ...], supplier_ids: tuple[str, ...], company_id: str | None = None,
-    expense_rows: list | None = None, tz=None,  # noqa: ANN001
+    expense_rows: list | None = None, tz=None, delivery_partner_ids: tuple[str, ...] = (),  # noqa: ANN001
 ) -> list[CashflowPoint]:
     """Money actually received and paid out, per day: customer payments in,
     supplier payments and expenses out."""
@@ -250,6 +266,9 @@ def _cashflow(
     )
     if customer_ids:
         payments = payments.filter(CustomerPayment.customer_id.in_(customer_ids))
+    if delivery_partner_ids:
+        # Collections on those people's orders: payments recorded against such an order.
+        payments = payments.filter(CustomerPayment.order_id.in_(_partner_order_ids(eff_org, delivery_partner_ids)))
     for received_on, amount in payments.with_entities(CustomerPayment.received_on, CustomerPayment.amount):
         inflow[business_time.local_date(received_on, tz or timezone.utc).isoformat()] += amount or 0
 
@@ -263,7 +282,7 @@ def _cashflow(
     for paid_on, amount in paid.with_entities(SupplierPayment.paid_on, SupplierPayment.amount):
         outflow[business_time.local_date(paid_on, tz or timezone.utc).isoformat()] += amount or 0
 
-    if not supplier_ids and not customer_ids:
+    if not supplier_ids and not customer_ids and not delivery_partner_ids:
         for expense in expense_rows if expense_rows is not None else _approved_expenses(db, eff_org, df, dt):
             outflow[business_time.local_date(expense.expense_date, tz or timezone.utc).isoformat()] += expense.amount or 0
 
@@ -298,6 +317,7 @@ def _approved_expenses(db: Session, eff_org: str, df: datetime, dt: datetime) ->
 def _receivables_payables(
     db: Session, org_id: str, customer_ids: tuple[str, ...], supplier_ids: tuple[str, ...],
     warehouse_ids: tuple[str, ...] = (), company_id: str | None = None,
+    delivery_partner_ids: tuple[str, ...] = (),
 ) -> ReceivablesPayables:
     """Balances are a position, not a period — they are always "as of now", so the
     date filter does not apply to them. Only the columns the figures need are read."""
@@ -329,6 +349,8 @@ def _receivables_payables(
     )
     if customer_ids:
         invoices = invoices.filter(Invoice.customer_id.in_(customer_ids))
+    if delivery_partner_ids:
+        invoices = invoices.filter(Invoice.order_id.in_(_partner_order_ids(eff_org, delivery_partner_ids)))
     # Each invoice's due as GET /invoices shows it (credit_display_service): total - paid -
     # credit notes against it, less the customer's unattached credit; walk-ins total - paid.
     from app.services import credit_display_service
@@ -338,12 +360,14 @@ def _receivables_payables(
     ).all()
     credit = credit_display_service.views(db, eff_org, {inv.customer_id for inv in open_invoices})
     overdue_receivables = 0.0
+    partner_receivables = 0.0
     for inv in open_invoices:
         view = credit.get(inv.customer_id)
         shown = view.due_for_invoice(inv) if view is not None else None
         outstanding = round(max((inv.total or 0) - (inv.amount_paid or 0), 0.0), 2) if shown is None else shown
         if outstanding <= 0:
             continue
+        partner_receivables = round(partner_receivables + outstanding, 2)
         ref = inv.due_date or inv.invoice_date
         if ref is None:
             continue
@@ -371,6 +395,10 @@ def _receivables_payables(
             # PurchaseInvoice.outstanding_balance
             overdue_payables += round(max(total - (returned or 0.0) - (amount_paid or 0.0), 0.0), 2)
 
+    if delivery_partner_ids:
+        # A customer's balance cannot be split by delivery person, so receivables become the
+        # open invoices of those people's orders (each invoice's due as GET /invoices shows it).
+        receivables = partner_receivables
     return ReceivablesPayables(
         receivables=receivables,
         payables=payables,
@@ -431,9 +459,9 @@ def _top_products(db: Session, org_id: str, order_ids: list[str]) -> list[TopPro
 def _expense_breakdown(
     db: Session, org_id: str, df: datetime, dt: datetime,
     company_id: str | None = None, supplier_ids: tuple[str, ...] = (), customer_ids: tuple[str, ...] = (),
-    expense_rows: list | None = None,
+    expense_rows: list | None = None, delivery_partner_ids: tuple[str, ...] = (),
 ) -> list[ExpenseSlice]:
-    if supplier_ids or customer_ids:
+    if supplier_ids or customer_ids or delivery_partner_ids:
         return []
     eff_org = company_id if company_id else org_id
     totals: dict[str, float] = defaultdict(float)
@@ -548,11 +576,14 @@ def _stock_watch(
 
 def _recent_orders(
     db: Session, org_id: str, customer_ids: tuple[str, ...], company_id: str | None = None, tz=None,  # noqa: ANN001
+    delivery_partner_ids: tuple[str, ...] = (),
 ) -> list[RecentOrder]:
     eff_org = company_id if company_id else org_id
     query = db.query(SalesOrder).filter(SalesOrder.organization_id == eff_org)
     if customer_ids:
         query = query.filter(SalesOrder.customer_id.in_(customer_ids))
+    if delivery_partner_ids:
+        query = query.filter(SalesOrder.id.in_(_partner_order_ids(eff_org, delivery_partner_ids)))
     # Each order's (non-credit-note) invoice totals come in the same query.
     billed = (
         db.query(Invoice.order_id.label("order_id"),
@@ -661,6 +692,7 @@ def build_admin_dashboard(
     warehouse_ids: tuple[str, ...] = (),
     customer_ids: tuple[str, ...] = (),
     supplier_ids: tuple[str, ...] = (),
+    delivery_partner_ids: tuple[str, ...] = (),
 ) -> AdminDashboardOut:
     """The filters arrive normalized (app.core.id_filters.normalize_ids): sorted, distinct
     tuples, empty = no filter, already checked to belong to the firm. Each narrows the
@@ -672,7 +704,8 @@ def build_admin_dashboard(
     start, end, df, dt = _resolve_range(date_from, date_to, tz)
     today = business_time.today(tz)
     # Sorted tuples: A+B and B+A share one entry, A / B / A+B never do.
-    cache_key = (org_id, str(tz), start, end, today, company_ids, warehouse_ids, customer_ids, supplier_ids)
+    cache_key = (org_id, str(tz), start, end, today, company_ids, warehouse_ids, customer_ids, supplier_ids,
+                 delivery_partner_ids)
     cached = _dashboard_cache_get(cache_key)
     if cached is not None:
         return cached
@@ -685,6 +718,8 @@ def build_admin_dashboard(
         SalesOrder.organization_id == eff_org, SalesOrder.created_at >= df, SalesOrder.created_at <= dt)
     if customer_ids:
         window = window.filter(SalesOrder.customer_id.in_(customer_ids))
+    if delivery_partner_ids:
+        window = window.filter(SalesOrder.id.in_(_partner_order_ids(eff_org, delivery_partner_ids)))
     window_rows = (
         window.outerjoin(Customer, Customer.id == SalesOrder.customer_id)
         .order_by(SalesOrder.created_at)
@@ -705,17 +740,21 @@ def build_admin_dashboard(
         ),
         2,
     )
-    expense_rows = [] if (supplier_ids or customer_ids) else _approved_expenses(db, eff_org, df, dt)
-    expenses = 0.0 if (supplier_ids or customer_ids) else round(sum(e.amount or 0 for e in expense_rows), 2)
+    # Expenses belong to no customer or delivery person: any of these filters leaves them out
+    # (0, no breakdown, no cash-flow outflow), the rule the customer filter always had.
+    narrowed = bool(supplier_ids or customer_ids or delivery_partner_ids)
+    expense_rows = [] if narrowed else _approved_expenses(db, eff_org, df, dt)
+    expenses = 0.0 if narrowed else round(sum(e.amount or 0 for e in expense_rows), 2)
 
     windows = _windows(start, end, tz)
     totals = tuple(_sales_totals(db, eff_org, customer_ids, company_id,
-                                 [windows["previous"], windows["today"], windows["month"]]))
+                                 [windows["previous"], windows["today"], windows["month"]],
+                                 delivery_partner_ids))
     today_from, today_to = windows["today"]
     # Today's placed orders split into fully delivered (completed) and the rest, in one query.
     fully_delivered = or_(SalesOrder.status == "completed", SalesOrder.fulfilment_status == "delivered")
     today_orders, delivered_orders, today_amount, delivered_amount = (
-        _sale_orders(db, eff_org, customer_ids, company_id)
+        _sale_orders(db, eff_org, customer_ids, company_id, delivery_partner_ids)
         .filter(SalesOrder.created_at >= today_from, SalesOrder.created_at <= today_to)
         .with_entities(
             func.count(SalesOrder.id),
@@ -732,6 +771,8 @@ def build_admin_dashboard(
     )
     if customer_ids:
         delivered_q = delivered_q.filter(Delivery.customer_id.in_(customer_ids))
+    if delivery_partner_ids:
+        delivered_q = delivered_q.filter(Delivery.delivery_partner_id.in_(delivery_partner_ids))
 
     today_block = DashboardToday(
         date=today.isoformat(), timezone=str(tz), orders=today_orders, sales=totals[1],
@@ -743,7 +784,8 @@ def build_admin_dashboard(
     # The same figures with no filter at all: only the customer filter ever narrowed
     # `today` (the window is always today; company = own org), so without one they are
     # identical and are reused instead of queried again.
-    overall = today_block if not customer_ids else _today_figures(db, org_id, tz, today, today_from, today_to)
+    overall = (today_block if not (customer_ids or delivery_partner_ids)
+               else _today_figures(db, org_id, tz, today, today_from, today_to))
     received_today = (
         db.query(func.coalesce(func.sum(CustomerPayment.amount), 0))
         .filter(CustomerPayment.organization_id == org_id,
@@ -765,10 +807,12 @@ def build_admin_dashboard(
             warehouse_id=",".join(warehouse_ids) or None,
             customer_id=",".join(customer_ids) or None,
             supplier_id=",".join(supplier_ids) or None,
+            delivery_partner_id=",".join(delivery_partner_ids) or None,
             company_ids=list(company_ids),
             warehouse_ids=list(warehouse_ids),
             customer_ids=list(customer_ids),
             supplier_ids=list(supplier_ids),
+            delivery_partner_ids=list(delivery_partner_ids),
         ),
         summary=_summary(db, eff_org, start, end, df, dt, period_sales, purchases, expenses, customer_ids, company_id,
                          tz=tz, totals=totals),
@@ -776,15 +820,17 @@ def build_admin_dashboard(
         orders=_orders(db, eff_org, customer_ids, company_id, df, dt,
                        rows=[(o.status, o.fulfilment_status) for o in window_rows]),
         cashflow=_cashflow(db, eff_org, start, end, df, dt, customer_ids, supplier_ids, company_id,
-                           expense_rows=expense_rows, tz=tz),
-        receivables_payables=_receivables_payables(db, eff_org, customer_ids, supplier_ids, warehouse_ids, company_id),
+                           expense_rows=expense_rows, tz=tz, delivery_partner_ids=delivery_partner_ids),
+        receivables_payables=_receivables_payables(db, eff_org, customer_ids, supplier_ids, warehouse_ids, company_id,
+                                                   delivery_partner_ids),
         top_customers=_top_customers(orders),
         top_products=_top_products(db, eff_org, [o.id for o in orders]),
         expense_breakdown=_expense_breakdown(db, eff_org, df, dt, company_id, supplier_ids, customer_ids,
-                                             expense_rows=expense_rows),
+                                             expense_rows=expense_rows, delivery_partner_ids=delivery_partner_ids),
         sales_trend=_sales_trend(orders, start, end, tz),
         stock_watch=_stock_watch(db, eff_org, warehouse_ids, company_id),
-        recent_orders=_recent_orders(db, eff_org, customer_ids, company_id, tz),
+        recent_orders=_recent_orders(db, eff_org, customer_ids, company_id, tz, delivery_partner_ids),
+        applied_delivery_partner_ids=list(delivery_partner_ids),
     )
     _dashboard_cache_put(cache_key, result)
     return result

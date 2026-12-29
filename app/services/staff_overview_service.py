@@ -767,6 +767,7 @@ def build_staff_overview(
         employee_id=staff.employee_id,
         name=staff.name,
         designation=staff.designation,
+        last_login_at=staff.last_login,
         workspace=workspace,
         role=(
             RoleBadge(
