@@ -14,7 +14,7 @@ rather than as a made-up zero.
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 # The two workspaces with a purpose-built layout. Anything else gets the generic one.
 SALES = "sales"
@@ -72,8 +72,17 @@ class AttendanceToday(BaseModel):
     departure: datetime | None = None
     return_to_office: datetime | None = None
     check_out: datetime | None = Field(default=None, description="final_check_out")
+    # The same two times under the attendance API's own names.
+    office_check_in: datetime | None = Field(default=None, description="Same as check_in")
+    final_check_out: datetime | None = Field(default=None, description="Same as check_out")
     active_duration_minutes: int | None = Field(
         default=None, description="Minutes between check-in and check-out (or now)")
+
+    @model_validator(mode="after")
+    def _attendance_names(self) -> "AttendanceToday":
+        self.office_check_in = self.check_in
+        self.final_check_out = self.check_out
+        return self
 
 
 class RoleBadge(BaseModel):
