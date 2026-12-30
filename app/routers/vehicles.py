@@ -11,6 +11,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core import partner_scope
 from app.core.database import get_db
 from app.core.deps import require_entitlement, require_permission, require_unlocked_org
 from app.core.pagination import paginate
@@ -64,9 +65,12 @@ def _org_id(user: User) -> str:
     return user.organization_id
 
 
-def _owned(db: Session, vehicle_id: str, org_id: str) -> Vehicle:
+def _owned(db: Session, vehicle_id: str, org_id: str, user: User | None = None) -> Vehicle:
     vehicle = db.get(Vehicle, vehicle_id)
     if vehicle is None or vehicle.organization_id != org_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found")
+    # An own-scope Delivery Partner reaches only the vehicles tied to them.
+    if user is not None and partner_scope.applies(db, user) and not partner_scope.sees_vehicle(db, user, vehicle):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found")
     return vehicle
 
@@ -103,6 +107,8 @@ def list_vehicles(
     db: Session = Depends(get_db),
 ) -> PaginatedResponse[VehicleOut]:
     query = db.query(Vehicle).filter(Vehicle.organization_id == _org_id(user))
+    if partner_scope.applies(db, user):
+        query = query.filter(partner_scope.vehicle_condition(user))
     if is_active is not None:
         query = query.filter(Vehicle.is_active == is_active)
     if status_filter:
@@ -197,7 +203,7 @@ def create_vehicle(
 def get_vehicle(
     vehicle_id: str, user: User = Depends(_view), db: Session = Depends(get_db)
 ) -> VehicleOut:
-    vehicle = _owned(db, vehicle_id, _org_id(user))
+    vehicle = _owned(db, vehicle_id, _org_id(user), user)
     return _vehicle_out(vehicle)
 
 
@@ -210,7 +216,7 @@ def update_vehicle(
     db: Session = Depends(get_db),
 ) -> VehicleOut:
     org_id = _org_id(user)
-    vehicle = _owned(db, vehicle_id, org_id)
+    vehicle = _owned(db, vehicle_id, org_id, user)
     data = payload.model_dump(exclude_unset=True)
 
     if data.get("vehicle_number") and _number_taken(
@@ -317,7 +323,7 @@ def list_vehicle_assignments(
 ) -> list[VehicleAssignmentHistoryOut]:
     """Retrieve historical driver assignments for a vehicle."""
     org_id = _org_id(user)
-    vehicle = _owned(db, vehicle_id, org_id)
+    vehicle = _owned(db, vehicle_id, org_id, user)
 
     history = (
         db.query(VehicleAssignmentHistory)
@@ -348,7 +354,7 @@ def get_vehicle_activity(
 ) -> list[VehicleActivityOut]:
     """Lightweight aggregation API for Vehicle Detail Activity timeline."""
     org_id = _org_id(user)
-    vehicle = _owned(db, vehicle_id, org_id)
+    vehicle = _owned(db, vehicle_id, org_id, user)
     activities = []
 
     # 1. Driver Assignments / Unassignments
@@ -505,7 +511,7 @@ def delete_vehicle(
     """Remove a vehicle. Refused while a delivery still names it — a challan already
     records that this van carried the goods. Deactivate it instead."""
     org_id = _org_id(user)
-    vehicle = _owned(db, vehicle_id, org_id)
+    vehicle = _owned(db, vehicle_id, org_id, user)
     used = db.query(Delivery).filter(Delivery.vehicle_id == vehicle.id).count()
     if used:
         raise HTTPException(

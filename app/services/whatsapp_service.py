@@ -157,8 +157,8 @@ def queue_auto_bill(db: Session, delivery) -> None:  # noqa: ANN001
     """A delivery was just confirmed delivered / partially delivered: once the transaction
     commits, send the bill if the customer paid nothing and a balance is due (decided then,
     so a collection taken in the same request counts)."""
-    if delivery is None or not delivery.sales_order_id:
-        return
+    if not settings.whatsapp_enabled or delivery is None or not delivery.sales_order_id:
+        return   # as receipts: nothing is queued while WhatsApp is off
     _queue(db).append(("auto_bill", delivery.organization_id, delivery.sales_order_id, delivery.id, None))
 
 

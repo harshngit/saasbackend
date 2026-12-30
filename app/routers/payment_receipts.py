@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core import partner_scope
 from app.core.database import get_db
 from app.core.deps import require_entitlement, require_permission, require_unlocked_org
 from app.core.pagination import paginate
@@ -65,9 +66,12 @@ def _org_id(user: User) -> str:
     return user.organization_id
 
 
-def _owned(db: Session, receipt_id: str, org_id: str) -> CustomerPayment:
+def _owned(db: Session, receipt_id: str, org_id: str, user: User | None = None) -> CustomerPayment:
     receipt = db.get(CustomerPayment, receipt_id)
     if receipt is None or receipt.organization_id != org_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payment receipt not found")
+    # An own-scope Delivery Partner reaches only payments tied to them.
+    if user is not None and partner_scope.applies(db, user) and not partner_scope.sees_payment(db, user, receipt):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payment receipt not found")
     return receipt
 
@@ -280,10 +284,13 @@ def list_receipts(
 ) -> PaginatedResponse[PaymentReceiptOut]:
     """Every payment this firm has received, newest first."""
     org_id = _org_id(user)
-    if include_voided and payment_service.voided_archive_available(db):
+    # (The voided archive is not offered to an own-scope Delivery Partner: it is not scoped.)
+    if include_voided and payment_service.voided_archive_available(db) and not partner_scope.applies(db, user):
         return _list_with_voided(db, org_id, customer_id=customer_id, invoice_id=invoice_id, search=search,
                                  page=page, page_size=page_size)
     query = db.query(CustomerPayment).filter(CustomerPayment.organization_id == org_id)
+    if partner_scope.applies(db, user):
+        query = query.filter(partner_scope.payment_condition(user))
     if customer_id:
         query = query.filter(CustomerPayment.customer_id == customer_id)
     if invoice_id:
@@ -320,7 +327,7 @@ def list_receipts(
 def get_receipt_detail(
     id: str, user: User = Depends(_view), db: Session = Depends(get_db)
 ) -> PaymentReceiptOut:
-    return _out(db, _owned(db, id, _org_id(user)))
+    return _out(db, _owned(db, id, _org_id(user), user))
 
 
 @router.patch("/{id}", response_model=PaymentReceiptOut)
@@ -338,7 +345,7 @@ def update_receipt(
     from a silent edit.
     """
     org_id = _org_id(user)
-    receipt = _owned(db, id, org_id)
+    receipt = _owned(db, id, org_id, user)
     data = payload.model_dump(exclude_unset=True)
 
     if data.get("receipt_number") and data["receipt_number"] != receipt.receipt_number:
@@ -389,6 +396,6 @@ def void_receipt(
 ) -> None:
     """Void a receipt — the money is taken back off the invoice and the customer's
     balance, leaving both exactly as they were before it."""
-    receipt = _owned(db, id, _org_id(user))
+    receipt = _owned(db, id, _org_id(user), user)
     payment_service.void(db, receipt, voided_by_id=user.id, source="payment_receipt")
     db.commit()

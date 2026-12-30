@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session, joinedload, lazyload
 from app.core.database import get_db
 from app.core.deps import get_current_user, has_permission, require_entitlement, require_permission, require_unlocked_org
 from app.core.files import content_disposition, document_filename
-from app.core import business_time, perf, scoping, workflow
+from app.core import business_time, partner_scope, perf, scoping, workflow
 from app.core.sorting import apply_sorting
 from app.models.enums import UserRole
 from app.models import (
@@ -1809,7 +1809,9 @@ def _pending_collections_view(db, user, *, search, customer_id, page, page_size,
         Customer.is_active.is_(True),
         collectable > 0.005,
     )
-    if not _is_delivery_partner(user):
+    if partner_scope.applies(db, user):
+        q = q.filter(partner_scope.customer_condition(user))
+    elif not _is_delivery_partner(user):
         q = scoping.owned_by(q, db, user, Customer.assigned_sales_officer_id)
     if customer_id:
         q = q.filter(Customer.id == customer_id)
