@@ -5,7 +5,9 @@
        └──────reject─────────┘   (corrected and resubmitted)
 
 - Nothing closes a run by itself: also when loaded = delivered + returned the run waits
-  for approval.
+  for approval. One exception: a settled run (nothing left on it, no delivery out) that is
+  in the way of the partner's other vehicle is closed automatically -- see "vehicle
+  conflicts" at the end. No stock moves when that happens.
 - Submit (POST /vehicle-stock/{id}/end-of-day): every line of the run gets its returned
   quantity -- the value sent for it, else what is left on the vehicle (loaded + extra -
   delivered, less what is still loaded for the partner's deliveries that are out). No line
@@ -348,3 +350,140 @@ def previous_day_runs(db: Session, org_id: str) -> list[VehicleLoading]:
                     VehicleLoading.date < start)
             .order_by(VehicleLoading.date, VehicleLoading.id)
             .all())
+
+
+# ------------------------------------------------------------------ vehicle conflicts
+#
+# A partner has one active run at a time, on one vehicle. When a new load names another
+# vehicle (the partner's assigned vehicle changed), or the Admin changes the assignment:
+#   - a run that is *settled* -- no units left on it (loaded + extra - delivered = 0 on
+#     every line, also true of a run with no lines) and none of the partner's deliveries
+#     on it still out (loaded / in_transit) -- is closed automatically: an approved closure
+#     record with every returned quantity 0, so nothing moves in the warehouse;
+#   - any other run blocks, with 409 VEHICLE_SESSION_CONFLICT naming it. Its stock is
+#     never moved to the other vehicle; it is closed by the normal end-of-day + approval.
+
+SESSION_CONFLICT = "VEHICLE_SESSION_CONFLICT"
+LOAD_CONFLICT_MESSAGE = "The active vehicle loading session for this delivery partner belongs to a different vehicle"
+AUTO_CLOSE_NOTE = "Closed automatically: nothing was left on the vehicle and no delivery was out"
+
+
+def remaining_units(loading: VehicleLoading) -> int:
+    return sum(_remaining(line) for line in (loading.items or []))
+
+
+def open_delivery_count(db: Session, loading: VehicleLoading) -> int:
+    """The partner's deliveries still out (loaded / in transit) on this run's vehicle."""
+    q = db.query(func.count(Delivery.id)).filter(
+        Delivery.organization_id == loading.organization_id,
+        Delivery.delivery_partner_id == loading.delivery_partner_id,
+        Delivery.status.in_(_OUT_DELIVERY_STATUSES),
+    )
+    if loading.vehicle_id:
+        q = q.filter(Delivery.vehicle_id == loading.vehicle_id)
+    return int(q.scalar() or 0)
+
+
+def is_settled(db: Session, loading: VehicleLoading) -> bool:
+    return remaining_units(loading) == 0 and open_delivery_count(db, loading) == 0
+
+
+def active_run(db: Session, org_id: str, partner_id: str) -> VehicleLoading | None:
+    return (db.query(VehicleLoading)
+            .filter(VehicleLoading.organization_id == org_id,
+                    VehicleLoading.delivery_partner_id == partner_id,
+                    VehicleLoading.status == RUN_ACTIVE)
+            .order_by(VehicleLoading.date.desc())
+            .first())
+
+
+def session_conflict(db: Session, loading: VehicleLoading, expected_vehicle_id: str | None,
+                     message: str) -> HTTPException:
+    from app.models import Vehicle
+    tz = business_time.org_timezone(db, loading.organization_id)
+    run_vehicle = db.get(Vehicle, loading.vehicle_id) if loading.vehicle_id else None
+    expected = db.get(Vehicle, expected_vehicle_id) if expected_vehicle_id else None
+    return HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+        "code": SESSION_CONFLICT,
+        "message": message,
+        "blocking_session_id": loading.id,
+        "session_date": business_time.local_date(loading.date, tz).isoformat(),
+        "session_status": loading.status,
+        "session_vehicle_id": loading.vehicle_id,
+        "session_vehicle_number": run_vehicle.vehicle_number if run_vehicle else None,
+        "expected_vehicle_id": expected_vehicle_id,
+        "expected_vehicle_number": expected.vehicle_number if expected else None,
+        "remaining_units": remaining_units(loading),
+        "open_deliveries": open_delivery_count(db, loading),
+    })
+
+
+def auto_close_settled(db: Session, user: User, loading: VehicleLoading, reason: str) -> None:
+    """Close a settled active run (see above) inside the caller's transaction: run
+    active -> closed, one approved closure record (the run's existing record is reused, a
+    rejected attempt going into review_history as on a resubmit). Returned quantities are
+    all 0, so no stock moves. Does not commit."""
+    result = db.execute(
+        update(VehicleLoading)
+        .where(VehicleLoading.id == loading.id, VehicleLoading.organization_id == loading.organization_id,
+               VehicleLoading.status == RUN_ACTIVE)
+        .values(status=RUN_CLOSED, updated_at=datetime.now(timezone.utc))
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        raise _conflict("LOADING_SESSION_CLOSED", "This vehicle run is no longer active.")
+    db.refresh(loading)
+    now = datetime.now(timezone.utc)
+    snapshot = []
+    for line in loading.items:
+        line.returned_qty = 0
+        snapshot.append({
+            "loading_item_id": line.id, "product_id": line.product_id, "variant_id": line.variant_id,
+            "product_name": line.product_name, "loaded_qty": line.loaded_qty or 0,
+            "extra_qty": line.extra_qty or 0, "delivered_qty": line.delivered_qty or 0,
+            "returned_qty": 0, "auto_filled": True, "remaining_qty": 0,
+            "held_for_open_deliveries_qty": 0, "expected_return_qty": 0, "left_on_vehicle_qty": 0,
+        })
+    note = f"{AUTO_CLOSE_NOTE} ({reason})"
+    if not table_ready(db):
+        db.flush()
+        return
+    closure = _newest(db, loading.id)
+    if closure is not None:
+        # One record per run: an earlier (rejected) attempt goes into review_history.
+        past = list(closure.review_history or [])
+        past.append({
+            "items": closure.items or [], "note": closure.note,
+            "submitted_by_id": closure.submitted_by_id,
+            "submitted_at": _iso(closure.submitted_at),
+            "reviewed_by_id": closure.reviewed_by_id,
+            "reviewed_at": _iso(closure.reviewed_at),
+            "rejection_reason": closure.rejection_reason,
+        })
+        closure.review_history = past
+        closure.items = snapshot
+        closure.note = note
+        closure.submitted_by_id = user.id
+        closure.submitted_at = now
+        closure.rejection_reason = None
+    else:
+        closure = VehicleLoadingClosure(organization_id=loading.organization_id, loading_id=loading.id,
+                                        items=snapshot, note=note, submitted_by_id=user.id, submitted_at=now)
+        db.add(closure)
+    closure.status = CLOSURE_APPROVED
+    closure.reviewed_by_id = None          # no reviewer: closed by the system
+    closure.reviewed_at = now
+    closure.review_note = AUTO_CLOSE_NOTE
+    db.flush()
+
+
+def clear_for_vehicle(db: Session, user: User, loading: VehicleLoading | None,
+                      expected_vehicle_id: str | None, message: str, reason: str) -> bool:
+    """A run on another vehicle than `expected_vehicle_id`: closed when settled (True),
+    else 409 VEHICLE_SESSION_CONFLICT. False when nothing is in the way."""
+    if loading is None or not loading.vehicle_id or loading.vehicle_id == expected_vehicle_id:
+        return False
+    if not is_settled(db, loading):
+        raise session_conflict(db, loading, expected_vehicle_id, message)
+    auto_close_settled(db, user, loading, reason)
+    return True

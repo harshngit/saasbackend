@@ -903,7 +903,7 @@ def load(
     from app.services import day_end_service
     day_end_service.require_stock_day_open(db, delivery.organization_id, delivery.delivery_partner_id)
     org_id = delivery.organization_id
-    from app.services import vehicle_session_service
+    from app.services import vehicle_closure_service, vehicle_session_service
     db.execute(sa_update(Delivery).where(Delivery.id == delivery.id).values(status=Delivery.status))
     db.refresh(delivery)
     locked_items = (
@@ -969,6 +969,14 @@ def load(
         lines = wanted
 
     loading = _open_loading(db, org_id, delivery.delivery_partner_id)
+    # The partner's open run is on another vehicle (their assigned vehicle changed): an
+    # empty or fully delivered run is closed automatically, one still holding stock or
+    # with deliveries out blocks with 409 VEHICLE_SESSION_CONFLICT.
+    if delivery.vehicle_id and vehicle_closure_service.clear_for_vehicle(
+        db, user, loading, delivery.vehicle_id,
+        vehicle_closure_service.LOAD_CONFLICT_MESSAGE, "the partner loaded another vehicle",
+    ):
+        loading = None
     if loading is None:
         loading = VehicleLoading(
             organization_id=org_id,
@@ -995,11 +1003,6 @@ def load(
             )
         if loading.vehicle_id is None and delivery.vehicle_id:
             loading.vehicle_id = delivery.vehicle_id
-        elif loading.vehicle_id and delivery.vehicle_id and loading.vehicle_id != delivery.vehicle_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="The active vehicle loading session for this delivery partner belongs to a different vehicle",
-            )
 
     # All the warehouse rows these lines touch, created if missing and row-locked in one
     # go, and the order lines' active holds in one query (instead of ~13 queries per line).
