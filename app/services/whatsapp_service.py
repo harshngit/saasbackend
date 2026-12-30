@@ -758,6 +758,27 @@ def build_invoice(db: Session, order, invoice) -> tuple[bytes, dict, str]:  # no
     return content, values, f"Invoice-{safe}.pdf"
 
 
+FIRM_NAME_MAX = 80
+
+
+def _firm_name(db: Session, org_id: str) -> str | None:
+    """The firm's name for the top of the bill / receipt, so the customer sees who sent it
+    (client points 1229, part 2). Control characters are dropped, runs of spaces collapsed and
+    a very long name is cut at FIRM_NAME_MAX characters; the PDF engine escapes the text
+    itself. None (the line is left out) when the firm has no name or only blanks."""
+    import unicodedata
+    from app.models import Organization
+    org = db.get(Organization, org_id)
+    raw = str(getattr(org, "name", None) or "")
+    text = "".join(" " if unicodedata.category(ch).startswith(("C", "Z")) else ch for ch in raw)
+    text = " ".join(text.split())
+    if not text:
+        return None
+    if len(text) > FIRM_NAME_MAX:
+        text = text[:FIRM_NAME_MAX - 3].rstrip() + "..."
+    return text
+
+
 def _receipt_banner(db: Session, org_id: str) -> bytes | None:
     """The company's own Receipt Banner (Company Branding), fitted to the receipt's fixed banner
     size. None when the company has not set one -- the receipt is then drawn without a banner;
@@ -783,7 +804,7 @@ def build_receipt(db: Session, order, payment) -> tuple[dict, dict, str]:  # noq
                   payment_date=_local(db, order.organization_id, payment.received_on).strftime("%d %b %Y"))
     doc = {
         "title": "Receipt",
-        "store_name": None,
+        "store_name": _firm_name(db, order.organization_id),
         "headline": "Payment Received!",
         "headline_amount": float(payment.amount or 0),
         "headline_caption": "Amount Paid",
@@ -833,7 +854,7 @@ def build_bill(db: Session, order, delivery) -> tuple[dict, dict, str]:  # noqa:
                   delivery_date=_local(db, order.organization_id, moment).strftime("%d %b %Y"))
     doc = {
         "title": "BILL",
-        "store_name": None,
+        "store_name": _firm_name(db, order.organization_id),
         "headline": PAYMENT_NOT_COMPLETED,
         "headline_amount": balance,
         "headline_caption": "Balance Due",

@@ -207,17 +207,34 @@ def _text_lines(pdf: _Pdf, text: str, width: float) -> list[str]:
     return pdf.multi_cell(width, 4.2, text, dry_run=True, output="LINES") or [text]
 
 
+NAME_MAX_LINES = 2
+
+
+def _name_lines(pdf: _Pdf, name: str) -> list[str]:
+    """The firm's name wrapped to the content width, at most NAME_MAX_LINES lines; a longer
+    name is cut with "..." on the last line so the header never grows past two lines."""
+    pdf.font(10, "B", SLATE)
+    lines = [ln for ln in _text_lines(pdf, name, CONTENT_W) if ln.strip()] or [name]
+    if len(lines) <= NAME_MAX_LINES:
+        return lines
+    last = lines[NAME_MAX_LINES - 1].rstrip()
+    while last and pdf.get_string_width(last + "...") > CONTENT_W:
+        last = last[:-1].rstrip()
+    return lines[:NAME_MAX_LINES - 1] + [last + "..."]
+
+
 def _render(doc: dict, height: float) -> tuple[_Pdf, float]:
     pdf = _Pdf(height)
     y = MARGIN + 2
     if doc.get("banner"):
         y = _banner(pdf, doc["banner"]) + 4
 
-    # Title (+ store name on the bill, as in the sample)
+    # Title (+ the firm's name, as in the sample), so the customer sees who sent it
     pdf.set_y(y)
     pdf.centred(doc["title"], 20, "B", h=9)
     if doc.get("store_name"):
-        pdf.centred(doc["store_name"], 10, "B", colour=SLATE, h=5.5)
+        for line in _name_lines(pdf, doc["store_name"]):
+            pdf.centred(line, 10, "B", colour=SLATE, h=5.5)
     y = pdf.get_y() + 3
 
     # Green tick

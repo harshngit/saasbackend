@@ -460,3 +460,64 @@ Vehicles work without these fields: existing rows read `null`, and every existin
 - Downgrade drops the four columns.
 
 The production order is now: deploy, then `alembic upgrade head` (`a9b0c1d2e3f5` → `c1d2e3f4a5b8` → `d4e5f6a7b8c0`).
+
+## Client points 1229, round 3 (2026-12-30)
+
+### 1. Send Bill only after delivery, and only while money is due
+
+Bug: `SO-10001-2026-0022` was only confirmed, not delivered, but `POST /orders/{id}/whatsapp/bill` still sent the bill.
+
+Now `POST /orders/{id}/whatsapp/bill` and its alias `POST /orders/{id}/send-bill` send the bill only when **both** are true:
+- the goods reached the customer: the order is delivered or partially delivered;
+- a balance is due (more than 0).
+
+"Delivered" is read from what the code really stores. Either one is enough:
+- the order's `fulfilment_status` is `delivered` or `partially_delivered`. Delivery confirm sets it, and pickup collect sets `delivered`;
+- one of the order's deliveries has `status` `delivered` or `partially_delivered`.
+
+When `delivery_id` is sent, that delivery itself must be delivered or partially delivered.
+
+The checks run in this order. When one fails, nothing is sent and no `whatsapp_messages` row is written.
+
+| Order | Check | Response |
+|---|---|---|
+| 1 | Order (or the given delivery) not found, or no permission | 404 / 403 |
+| 2 | Not delivered or partially delivered yet | 409 `{"code": "NOT_DELIVERED", "message": …}` |
+| 3 | No balance due | 409 `{"code": "NOTHING_DUE", "message": …}` |
+| 4 | Customer has no valid mobile number | 422 `NO_PHONE` |
+| 5 | WhatsApp not set up / not on the plan | 503 / 403 |
+
+These are unchanged:
+- the automatic bill on delivery confirm, with Sushil's `f138bfc` rule;
+- `POST /deliveries/{id}/payment-not-completed`. It already checks its own delivery (`NOT_DELIVERED`, `PAYMENT_COLLECTED`, `NOTHING_DUE`) and stays idempotent;
+- Delivery Partner scoping;
+- the resend: a delivered order with a balance can be sent again on purpose.
+
+No migration.
+
+### 2. The firm's name on the bill and the receipt
+
+The bill and receipt PDFs showed only the BEAS Suite logo. Now the firm's name is printed right under the title ("BILL" / "Receipt"), on both.
+
+- **Name missing or blank:** the line is left out, and nothing fails.
+- **Clean-up:** control characters and odd spaces are removed and repeated spaces are collapsed. fpdf escapes the text itself, so a name cannot add PDF syntax.
+- **Long name:** cut at 80 characters with "...". It wraps to at most 2 lines, and if it is still longer the last line is cut with "...".
+- **Unchanged:** the company's receipt banner and the BEAS Suite logo at the bottom.
+- **Fonts:** DM Sans has no Devanagari glyphs. A Hindi or Marathi firm name does not fail, but those characters may print blank. Telling the firm to use a Latin-script name is the quick fix; bundling a Devanagari font is a later option.
+
+No migration.
+
+### Tests (SQLite, each file in its own empty temp folder, WhatsApp mocked)
+
+| Test file | Result |
+|---|---|
+| `test_send_bill_after_delivery` (new, part 1) | 6 passed |
+| `test_bill_receipt_firm_name` (new, part 2) | 6 passed |
+| `test_auto_bill_and_send_bill` | 13 passed |
+| `test_delivery_payment_not_completed` | 12 passed |
+| `test_whatsapp_test_allowlist` (updated: a manual bill now needs a delivered order) | 6 passed |
+| `test_whatsapp_receipt_invoice`, `test_receipt_banner`, `test_collection_perm_receipt_void` | 24, 4, 4 passed |
+
+Wider run: 73 files (WhatsApp, bill, receipt, delivery, order and client-point tests): **410 passed**. These fail, all on the known list, and none of the failures touch the bill or the PDF:
+- `test_delivery_surplus_redistribution`, `test_order_warehouse_integrity`, `test_delivery_day_end`, `test_payment_lock_order`, `test_order_create_atomic_and_locks`;
+- `test_delivery_confirm_performance`: 1 failed (54 queries, limit 50). It gives the same 54 on `ee9e3ec`, before this change.
