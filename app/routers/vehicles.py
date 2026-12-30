@@ -65,6 +65,15 @@ def _org_id(user: User) -> str:
     return user.organization_id
 
 
+def _no_partner(db: Session, user: User) -> None:
+    """Vehicles are back-office records: a Delivery Partner never creates or deletes one,
+    whatever its role grants (the partner is chosen at Vehicle Loading)."""
+    from app.services import delivery_service, role_service
+    if not role_service.is_full_access(user) and delivery_service.is_delivery_partner(db, user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="A delivery partner cannot create or delete vehicles")
+
+
 def _owned(db: Session, vehicle_id: str, org_id: str, user: User | None = None) -> Vehicle:
     vehicle = db.get(Vehicle, vehicle_id)
     if vehicle is None or vehicle.organization_id != org_id:
@@ -148,6 +157,7 @@ def create_vehicle(
     _unlocked: User = Depends(require_unlocked_org),
     db: Session = Depends(get_db),
 ) -> VehicleOut:
+    _no_partner(db, user)
     org_id = _org_id(user)
     if _number_taken(db, org_id, payload.vehicle_number):
         raise HTTPException(
@@ -446,6 +456,7 @@ def bulk_delete_vehicles(
     Refused if any vehicle is referenced in delivery records or has an active loading session.
     Atomic (all-or-nothing).
     """
+    _no_partner(db, user)
     org_id = _org_id(user)
     unique_ids = list(dict.fromkeys(payload.ids))
     vehicles = (
@@ -510,6 +521,7 @@ def delete_vehicle(
 ) -> None:
     """Remove a vehicle. Refused while a delivery still names it — a challan already
     records that this van carried the goods. Deactivate it instead."""
+    _no_partner(db, user)
     org_id = _org_id(user)
     vehicle = _owned(db, vehicle_id, org_id, user)
     used = db.query(Delivery).filter(Delivery.vehicle_id == vehicle.id).count()

@@ -72,6 +72,11 @@ def is_reviewer(db: Session, user: User) -> bool:
 
     if role_service.is_full_access(user):
         return True
+    # A Delivery Partner never reviews closures, even with Deliveries > Approve (they would
+    # approve their own runs' stock returns).
+    from app.services import delivery_service
+    if delivery_service.is_delivery_partner(db, user):
+        return False
     if user.role == UserRole.ACCOUNTANT:
         return True
     role = role_service.role_for(db, user)
