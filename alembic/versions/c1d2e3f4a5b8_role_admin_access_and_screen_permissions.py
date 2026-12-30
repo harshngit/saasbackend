@@ -13,6 +13,16 @@
    Approve for a Delivery Partner role (client point 3).
    Idempotent: a role that already has a row for a module is left alone, so a rerun (or
    a role already saved through the new Roles screen) changes nothing.
+3. Data (fix after Sushil's dev check): the web showed Accounts Payable, Supplier Payments
+   and Supplier Invoices to every role with Invoices, while their APIs were gated by their
+   own modules, which roles like the default Accountant never had. A role WITH an Invoices
+   row and WITHOUT a row for one of these three gets that row copied from its Invoices
+   flags -- only the actions the module's API checks (INVOICE_COPIES), never one the role
+   lacks on Invoices; an existing row is never touched. Roles without Invoices get nothing.
+   Receivables keeps its source, Reports: before 1229 its API (/reports/customer-outstanding)
+   was gated by Reports, not Invoices, so copying from Reports keeps exactly that access.
+   scripts/reapply_invoice_screen_rows.py runs only this step on a database that already
+   ran the first version of this revision.
 
 Downgrade drops the column. The added permission rows stay (older code ignores them).
 
@@ -51,6 +61,13 @@ SOURCES = {
     "purchase_returns": "purchases",
 }
 NO_SOURCE = ("roles", "object_fields", "appearance", "audit_log")
+# Screens the web showed with Invoices: module -> the actions its API checks (the only ones
+# copied from the role's Invoices row).
+INVOICE_COPIES = {
+    "accounts_payable": ("view",),
+    "supplier_payments": ("view", "create", "approve"),
+    "supplier_invoices": ("view", "create", "edit", "approve", "delete"),
+}
 
 
 def _lock_timeout() -> None:
@@ -84,7 +101,38 @@ def expand(perms: dict, name: str | None, workspace: str | None) -> dict:
         perms[module] = row
     for module in NO_SOURCE:
         perms.setdefault(module, {a: False for a in ACTIONS})
+    return expand_invoice_screens(perms)
+
+
+def expand_invoice_screens(perms: dict) -> dict:
+    """Step 3 only (pure): Accounts Payable / Supplier Payments / Supplier Invoices rows
+    copied from the role's Invoices row where the role has none yet."""
+    perms = dict(perms or {})
+    invoices = perms.get("invoices")
+    if not isinstance(invoices, dict) or not any(bool(v) for v in invoices.values()):
+        return perms
+    for module, actions in INVOICE_COPIES.items():
+        if module in perms:
+            continue
+        row = {a: (a in actions and bool(invoices.get(a, False))) for a in ACTIONS}
+        if any(row.values()):
+            perms[module] = row
     return perms
+
+
+def apply(bind, step=expand) -> int:  # noqa: ANN001
+    """Rewrite every role's matrix with `step`; returns how many roles changed."""
+    changed = 0
+    rows = bind.execute(sa.text("SELECT id, name, workspace, permissions FROM roles")).fetchall()
+    for role_id, name, workspace, raw in rows:
+        perms = raw if isinstance(raw, dict) else json.loads(raw or "{}")
+        new = step(perms, name, workspace) if step is expand else step(perms)
+        if new != perms:
+            bind.execute(sa.text("UPDATE roles SET permissions = :p WHERE id = :id")
+                         .bindparams(sa.bindparam("p", type_=sa.JSON())),
+                         {"p": new, "id": role_id})
+            changed += 1
+    return changed
 
 
 def upgrade() -> None:
@@ -92,15 +140,7 @@ def upgrade() -> None:
     if not _has_column():
         op.add_column("roles", sa.Column("admin_access", sa.Boolean(), nullable=False,
                                          server_default=sa.false()))
-    bind = op.get_bind()
-    rows = bind.execute(sa.text("SELECT id, name, workspace, permissions FROM roles")).fetchall()
-    for role_id, name, workspace, raw in rows:
-        perms = raw if isinstance(raw, dict) else json.loads(raw or "{}")
-        new = expand(perms, name, workspace)
-        if new != perms:
-            bind.execute(sa.text("UPDATE roles SET permissions = :p WHERE id = :id")
-                         .bindparams(sa.bindparam("p", type_=sa.JSON())),
-                         {"p": new, "id": role_id})
+    apply(op.get_bind())
 
 
 def downgrade() -> None:
