@@ -653,6 +653,14 @@ def _review_target(db: Session, id: str, user: User) -> str:
     loading = db.get(VehicleLoading, id)
     if loading is None or loading.organization_id != org_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle loading session not found")
+    # Nobody reviews the closure of their own run -- whatever the role, Admin Access included
+    # (client points 1229, B): the stock they bring back must be checked by someone else.
+    if loading.delivery_partner_id == user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={
+            "code": "OWN_CLOSURE",
+            "message": "You cannot approve or reject the closure of your own vehicle run. "
+                       "Another Admin or Accountant must review it.",
+        })
     return org_id
 
 
