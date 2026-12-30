@@ -63,7 +63,7 @@ def get_driver_active_vehicle(db: Session, org_id: str, driver_id: str) -> Vehic
     """
     if not driver_id or not org_id:
         return None
-    return (
+    assigned = (
         db.query(Vehicle)
         .filter(
             Vehicle.organization_id == org_id,
@@ -72,6 +72,25 @@ def get_driver_active_vehicle(db: Session, org_id: str, driver_id: str) -> Vehic
             Vehicle.is_active.is_(True),
         )
         .order_by(Vehicle.updated_at.desc(), Vehicle.created_at.desc(), Vehicle.id.desc())
+        .first()
+    )
+    if assigned is not None:
+        return assigned
+    # A vehicle need not have an assigned delivery partner (the partner is chosen at Vehicle
+    # Loading): then it is the vehicle of the partner's open run, if that vehicle is active.
+    from app.models import VehicleLoading
+    return (
+        db.query(Vehicle)
+        .join(VehicleLoading, VehicleLoading.vehicle_id == Vehicle.id)
+        .filter(
+            VehicleLoading.organization_id == org_id,
+            VehicleLoading.delivery_partner_id == driver_id,
+            VehicleLoading.status.in_(("active", "pending_approval")),
+            Vehicle.organization_id == org_id,
+            Vehicle.status == "active",
+            Vehicle.is_active.is_(True),
+        )
+        .order_by((VehicleLoading.status == "active").desc(), VehicleLoading.date.desc(), VehicleLoading.id.desc())
         .first()
     )
 
