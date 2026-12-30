@@ -412,3 +412,51 @@ Three bill tests were changed because the bill is now sent automatically on conf
 | `test_g2_login_staff_attendance` | 17 passed |
 | `test_whatsapp_manual_invoice_send` | 8 passed |
 | `test_whatsapp_receipt_invoice` | 24 passed |
+
+
+## Sushil's decisions (2026-12-30) and vehicle fields
+
+1. **Receivables:** keep Reports as the source. No change.
+2. **New firms:** the default Accountant role now gets the three payables rows. They are derived from its own Invoices row and limited to the actions each API checks:
+   - `accounts_payable`: view;
+   - `supplier_payments`: view, create, approve;
+   - `supplier_invoices`: view, create, edit, approve, delete.
+
+   It never gets more than it has on Invoices. These rows are marked new-firm-only, so the default-role backfill never adds them to existing firms. Existing roles get them from migration `c1d2e3f4a5b8`. The other default roles are unchanged.
+3. **Dev script** `scripts/reapply_invoice_screen_rows.py`:
+   - When `DATABASE_URL` is not set, it asks for the DEV database URL at a hidden prompt (getpass).
+   - The URL is never printed, logged, echoed or written to a file, not even its host or user name.
+   - Connection errors are shown without their details.
+   - It always prints "Check this is the DEV database" and continues only when you type `DEV`.
+   - Dry run is the default and `--apply` writes, in one transaction. Output is counts only.
+
+### Vehicles: make, model, year, notes (migration `d4e5f6a7b8c0`)
+
+New optional fields on `POST /vehicles`, `PATCH /vehicles/{id}`, `GET /vehicles` (list) and `GET /vehicles/{id}`:
+
+| Field | Type | Rules |
+|---|---|---|
+| `make` | string or null | up to 100 characters, trimmed; blank means null |
+| `model` | string or null | up to 100 characters, trimmed; blank means null |
+| `year` | integer or null | 1950 to next year |
+| `notes` | string or null | up to 1000 characters, trimmed; blank means null |
+
+On `PATCH`, only the fields sent change. Sending `null` or `""` clears a field. A value out of range gives 422.
+
+Example:
+
+```json
+POST /vehicles
+{ "vehicle_number": "MH 12 AB 1234", "vehicle_type": "Tempo", "make": "Tata", "model": "Ace Gold", "year": 2022, "notes": "Spare key in the office" }
+→ 201 { "id": "…", "vehicle_number": "MH 12 AB 1234", "make": "Tata", "model": "Ace Gold", "year": 2022, "notes": "Spare key in the office", … }
+```
+
+Vehicles work without these fields: existing rows read `null`, and every existing field and behaviour is unchanged. Vehicle Loading, closures, deliveries and the dashboard embed only a small vehicle brief (id and number). That brief is unchanged, so the Flutter contract is unaffected.
+
+**Migration `d4e5f6a7b8c0`** (on `c1d2e3f4a5b8`) adds four nullable columns to `vehicles`: `make` VARCHAR(100), `model` VARCHAR(100), `year` INTEGER, `notes` TEXT.
+
+- No existing row is touched.
+- Each column is added only when missing, so it is safe to run twice.
+- Downgrade drops the four columns.
+
+The production order is now: deploy, then `alembic upgrade head` (`a9b0c1d2e3f5` → `c1d2e3f4a5b8` → `d4e5f6a7b8c0`).
