@@ -151,3 +151,72 @@ def test_dev_reapply_helper_fills_only_the_three_rows_and_is_idempotent(capsys):
     with engine.begin() as conn:
         assert helper.run(conn, apply=True) == 0
     assert _perms(engine) == after
+
+
+# ------------------------------------------------------------------ the dev script's URL prompt
+
+SECRET_BITS = ("secretuser", "s3cretpw", "secret-host", "secretdb")
+
+
+def _sqlite_with_roles(tmp_path) -> str:  # noqa: ANN001
+    path = tmp_path / "secret-host-secretdb.db"
+    url = f"sqlite:///{path.as_posix()}"
+    engine = sa.create_engine(url)
+    with engine.begin() as conn:
+        conn.execute(sa.text("CREATE TABLE roles (id TEXT PRIMARY KEY, name TEXT, workspace TEXT, permissions TEXT)"))
+        conn.execute(sa.text("INSERT INTO roles VALUES ('r', 'Billing', 'accounts', :p)"),
+                     {"p": json.dumps({"invoices": _row(view=True)})})
+    engine.dispose()
+    return url
+
+
+def test_script_prompts_hidden_when_no_database_url_and_prints_nothing_of_it(tmp_path, capsys):
+    url = _sqlite_with_roles(tmp_path)
+    prompts = []
+
+    def ask(prompt):  # stands in for getpass.getpass (hidden input)
+        prompts.append(prompt)
+        return url
+
+    assert helper.main([], environ={}, ask=ask, read=lambda _p: "DEV") == 1          # dry run: 1 role
+    assert prompts and "hidden" in prompts[0]
+    assert helper.main(["--apply"], environ={}, ask=ask, read=lambda _p: "DEV") == 1
+    assert helper.main(["--apply"], environ={}, ask=ask, read=lambda _p: "DEV") == 0  # idempotent
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert "Check this is the DEV database" in text
+    assert url not in text and str(tmp_path) not in text
+    assert not any(bit in text for bit in SECRET_BITS)
+
+
+def test_script_uses_the_environment_url_without_prompting(tmp_path):
+    url = _sqlite_with_roles(tmp_path)
+
+    def ask(_p):
+        raise AssertionError("must not prompt when DATABASE_URL is set")
+
+    assert helper.main([], environ={"DATABASE_URL": url}, ask=ask, read=lambda _p: "DEV") == 1
+
+
+def test_script_stops_unless_dev_is_typed(tmp_path, capsys):
+    url = _sqlite_with_roles(tmp_path)
+    import pytest
+    with pytest.raises(SystemExit) as stop:
+        helper.main(["--apply"], environ={}, ask=lambda _p: url, read=lambda _p: "yes")
+    assert "nothing was changed" in str(stop.value).lower()
+    engine = sa.create_engine(url)
+    with engine.connect() as conn:
+        perms = json.loads(conn.execute(sa.text("SELECT permissions FROM roles")).scalar())
+    engine.dispose()
+    assert "accounts_payable" not in perms
+
+
+def test_script_hides_connection_errors(capsys):
+    import pytest
+    bad = "postgresql://secretuser:s3cretpw@secret-host.invalid:5432/secretdb?connect_timeout=2"
+    with pytest.raises(SystemExit) as stop:
+        helper.main([], environ={}, ask=lambda _p: bad, read=lambda _p: "DEV")
+    out = capsys.readouterr()
+    text = str(stop.value) + out.out + out.err
+    assert "details hidden" in text
+    assert not any(bit in text for bit in SECRET_BITS)

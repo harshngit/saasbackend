@@ -86,10 +86,29 @@ def test_default_accountant_access_matches_the_permission_table(tokens, path):
           f"{r.json().get('detail', '') if r.status_code != 200 else ''}")
 
 
+PAYABLES = ("/supplier-invoices", "/accounts-payable", "/supplier-payments")
+
+
 def test_none_of_the_seven_is_granted_by_default_today():
-    # Deliveries > View (+ Approve) is now part of a new firm's default Accountant; the rest are not.
+    # Deliveries > View (+ Approve) is part of a new firm's default Accountant, and since
+    # Sushil's 1229 decision so are the three payables screens (from its Invoices row).
     assert _default_has(REQUIRED["/delivery-day-ends"])
-    assert not any(_default_has(req) for path, req in REQUIRED.items() if path != "/delivery-day-ends")
+    assert all(_default_has(REQUIRED[path]) for path in PAYABLES)
+    assert not any(_default_has(req) for path, req in REQUIRED.items()
+                   if path != "/delivery-day-ends" and path not in PAYABLES)
+
+
+def test_default_accountant_payables_rows_follow_its_invoices_row():
+    matrices = default_role_matrices()
+    acc = matrices["Accountant"]
+    granted = {m: {a for a, v in acc[m].items() if v} for m in ("accounts_payable", "supplier_payments", "supplier_invoices")}
+    assert granted == {"accounts_payable": {"view"},
+                       "supplier_payments": {"view", "create", "approve"},
+                       "supplier_invoices": {"view", "create", "edit", "approve", "delete"}}
+    invoices = {a for a, v in acc["invoices"].items() if v}
+    assert all(actions <= invoices for actions in granted.values())       # never more than Invoices
+    for other in ("Sales Officer", "Delivery Partner"):                     # other defaults unchanged
+        assert not any(m in matrices[other] for m in granted)
     # what the default Accountant does have, for comparison
     granted = default_role_matrices()["Accountant"]
     assert granted["purchases"]["view"] and granted["grn"]["view"] and granted["suppliers"]["view"]

@@ -3,14 +3,18 @@ copy of migration c1d2e3f4a5b8 (step 3), on a database that already ran the firs
 of that revision (dev). Idempotent: a role that already has a row for one of these modules
 is never touched, and a role without Invoices gets nothing, so running it twice changes nothing.
 
-Default is a dry run: it prints how many roles would change, per module, and writes nothing.
-
-    python scripts/reapply_invoice_screen_rows.py            # dry run
+    python scripts/reapply_invoice_screen_rows.py            # dry run (default): counts only
     python scripts/reapply_invoice_screen_rows.py --apply    # write, in one transaction
 
-It uses the app's DATABASE_URL (the same settings the app uses); it prints no connection
-string, no role names and no permissions. Not needed where c1d2e3f4a5b8 has not run yet
-(live): the corrected migration does this itself.
+The database: DATABASE_URL from the environment if it is set; otherwise the script asks for
+the DEV database URL at a HIDDEN prompt (getpass: nothing is echoed). The URL is kept only in
+this process's memory -- never printed, logged, echoed or written to a file, not even its
+host or user name; connection errors are reported without their details. There is no safe,
+non-secret way to tell a dev database from a live one, so the script always prints
+"Check this is the DEV database" and continues only when you type DEV.
+
+Output is counts only: no role names, no permissions. Not needed where c1d2e3f4a5b8 has not
+run yet (live): the corrected migration does this itself.
 """
 import argparse
 import importlib.util
@@ -65,13 +69,52 @@ def run(bind, apply: bool) -> int:  # noqa: ANN001
     return len(updates)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+def database_url(environ=os.environ, ask=None) -> str:  # noqa: ANN001
+    """DATABASE_URL from the environment, else a hidden prompt. Never printed."""
+    url = (environ.get("DATABASE_URL") or "").strip()
+    if url:
+        return url
+    if ask is None:
+        import getpass
+        ask = getpass.getpass
+    url = (ask("DEV database URL (hidden, not echoed): ") or "").strip()
+    if not url:
+        raise SystemExit("No database URL given. Stopping.")
+    return url
+
+
+def confirm_dev(read=input) -> None:  # noqa: ANN001
+    print("Check this is the DEV database. This script is for dev only.")
+    if (read("Type DEV to continue: ") or "").strip() != "DEV":
+        raise SystemExit("Not confirmed. Stopping; nothing was changed.")
+
+
+def _engine(url: str):  # noqa: ANN202
+    """An engine for `url`, normalised like the app's (postgres:// -> psycopg 3, PlanetScale
+    sslrootcert). hide_parameters keeps values out of any SQL error text."""
+    from app.core.config import Settings
+    return sa.create_engine(Settings(database_url=url).sqlalchemy_database_url,
+                            hide_parameters=True, pool_pre_ping=True)
+
+
+def main(argv=None, environ=os.environ, ask=None, read=input) -> int:  # noqa: ANN001
+    parser = argparse.ArgumentParser(description="Re-apply the Invoices payables role rows (dev).")
     parser.add_argument("--apply", action="store_true", help="write the changes (default: dry run)")
-    args = parser.parse_args()
-    from app.core.database import engine
-    with engine.begin() as conn:
-        run(conn, args.apply)
+    args = parser.parse_args(argv)
+    url = database_url(environ, ask)
+    confirm_dev(read)
+    try:
+        engine = _engine(url)
+        try:
+            with engine.begin() as conn:
+                return run(conn, args.apply)
+        finally:
+            engine.dispose()
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- the message may contain the URL: never shown
+        raise SystemExit(f"Could not use the database ({type(exc).__name__}; details hidden). "
+                         "Nothing was changed.") from None
 
 
 if __name__ == "__main__":

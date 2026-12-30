@@ -247,7 +247,28 @@ DATA_SCOPES = ("all", "own", "team")
 DEFAULT_DATA_SCOPE = "all"
 
 
+# Payables screens a role gets from its Invoices row (Sushil, 1229): module -> the actions
+# its API checks. Used for the default Accountant and by migration c1d2e3f4a5b8.
+INVOICE_SCREEN_ACTIONS: dict[str, tuple[str, ...]] = {
+    "accounts_payable": ("view",),
+    "supplier_payments": ("view", "create", "approve"),
+    "supplier_invoices": ("view", "create", "edit", "approve", "delete"),
+}
+
+
+def _from_invoices(invoices: dict[str, bool]) -> dict[str, dict[str, bool]]:
+    """The payables rows for an Invoices row: never an action the row does not have."""
+    return {m: _perm(**{a: bool(invoices.get(a)) for a in actions}) for m, actions in INVOICE_SCREEN_ACTIONS.items()}
+
+
 def default_role_matrices() -> dict[str, dict[str, dict[str, bool]]]:
+    matrices = _base_role_matrices()
+    accountant = matrices["Accountant"]
+    accountant.update(_from_invoices(accountant["invoices"]))
+    return matrices
+
+
+def _base_role_matrices() -> dict[str, dict[str, dict[str, bool]]]:
     return {
         "Sales Officer": {
             "dashboard": _view_only(),
@@ -300,7 +321,14 @@ def default_role_matrices() -> dict[str, dict[str, dict[str, bool]]]:
 # (role, module) pairs of the default matrices that are given only to roles created for a
 # new firm. seed_default_roles' backfill (which adds modules missing from an existing firm's
 # default roles) skips them, so existing firms' roles are left exactly as their Admin set them.
-NEW_ORG_ONLY_MODULES: frozenset[tuple[str, str]] = frozenset({("Accountant", "deliveries")})
+NEW_ORG_ONLY_MODULES: frozenset[tuple[str, str]] = frozenset({
+    ("Accountant", "deliveries"),
+    # Payables rows (Sushil, 1229): new firms only. Existing roles get them from migration
+    # c1d2e3f4a5b8, copied from their own Invoices row, so the backfill never adds them.
+    ("Accountant", "accounts_payable"),
+    ("Accountant", "supplier_payments"),
+    ("Accountant", "supplier_invoices"),
+})
 
 
 def normalize_permissions(permissions: dict | None) -> dict[str, dict[str, bool]]:
