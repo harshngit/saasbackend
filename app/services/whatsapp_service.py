@@ -67,6 +67,31 @@ PROVIDER_DOWN = "WhatsApp provider is unavailable; try again later"
 DOCUMENT_FAILED = "The PDF could not be prepared"
 NO_INVOICE = "Delivered, but the order has no invoice yet: it is sent when the invoice is generated"
 NO_BILL_TEMPLATE = "The bill WhatsApp template is not set"
+NOT_ALLOWLISTED = ("Not sent: this number is not on the WhatsApp test allowlist "
+                   "(WHATSAPP_TEST_ALLOWLIST is set on this server)")
+
+
+def mask_last4(e164: str | None) -> str:
+    """Log-safe number: every digit but the last 4 hidden."""
+    digits = "".join(ch for ch in (e164 or "") if ch.isdigit())
+    return f"******{digits[-4:]}" if len(digits) >= 4 else "<none>"
+
+
+def test_allowlist() -> frozenset[str] | None:
+    """The numbers WhatsApp may go to on this server, or None for no restriction. Entries
+    are normalised like customer numbers; a set list whose entries are all invalid allows
+    nothing (fails safe)."""
+    raw = (settings.whatsapp_test_allowlist or "").strip()
+    if not raw:
+        return None
+    numbers = {normalize_indian_mobile(part.strip()) for part in raw.split(",") if part.strip()}
+    numbers.discard(None)
+    return frozenset(numbers)
+
+
+def allowlisted(e164: str | None) -> bool:
+    allowed = test_allowlist()
+    return allowed is None or (e164 is not None and e164 in allowed)
 
 # Partial-payment receipt tag (label on the PDF and in its file name).
 PAYMENT_INCOMPLETE = "PAYMENT INCOMPLETE"
@@ -460,6 +485,10 @@ def _send(db: Session, kind: str, org_id: str, order_id: str, payment_id: str | 
         return _finish(db, message, "skipped", NO_BILL_TEMPLATE)
     if phone is None:
         return _finish(db, message, "skipped", NO_PHONE)
+    if not allowlisted(phone):
+        logger.info("WhatsApp %s for order %s skipped: %s is not on the test allowlist",
+                    kind, order.id, mask_last4(phone))
+        return _finish(db, message, "skipped", NOT_ALLOWLISTED)
 
     try:
         if kind == "invoice":
@@ -533,6 +562,9 @@ def _body_values(spec: str, values: dict) -> list[str]:
 
 def _post_template(template: str, e164: str, link: str, filename: str, body: list[str]) -> tuple[bool, str | None, str | None]:
     """One MSG91 WhatsApp template send with a document header. (ok, request id, reason)."""
+    if not allowlisted(e164):   # last line of defence; _send records the skip first
+        logger.info("MSG91 WhatsApp send to %s blocked by the test allowlist", mask_last4(e164))
+        return False, None, NOT_ALLOWLISTED
     components = {"header_1": {"type": "document", "value": link, "filename": filename}}
     for i, value in enumerate(body, start=1):
         components[f"body_{i}"] = {"type": "text", "value": value}

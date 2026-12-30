@@ -54,6 +54,8 @@ const ENV_KEYS = [
   "MSG91_WA_RECEIPT_BODY_VARS",
   "MSG91_WA_BILL_TEMPLATE",
   "MSG91_WA_BILL_BODY_VARS",
+  // DEV safety net: customer WhatsApp only to these numbers (a secret; empty = no limit)
+  "WHATSAPP_TEST_ALLOWLIST",
 
   // Real client IP for rate limiting
   "CLIENT_IP_HEADER",

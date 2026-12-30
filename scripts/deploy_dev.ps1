@@ -77,7 +77,9 @@ $AllowedSecrets = @(
     "RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET",
     "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REDIRECT_URI",
     "CLIENT_IP_HEADER", "LOG_LEVEL",
-    "MSG91_AUTH_KEY", "MSG91_WHATSAPP_NUMBER"
+    "MSG91_AUTH_KEY", "MSG91_WHATSAPP_NUMBER",
+    # DEV safety net: comma-separated numbers customer WhatsApp may go to (client points 1229).
+    "WHATSAPP_TEST_ALLOWLIST"
 )
 $ForbiddenSecretPrefixes = @("MSG91_", "FIREBASE_", "WHATSAPP_", "PUSH_")
 # Secrets -GenerateSecret may create. Formats: see New-DevSecretValue.
