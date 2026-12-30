@@ -83,13 +83,18 @@ def org_blocked_message(org_status) -> str:  # noqa: ANN001 -- enum member or ra
     return ORG_LOCKED_MESSAGE
 
 
-def require_system_role(*roles: SystemRole) -> Callable[[User], User]:
-    """Restrict an endpoint to the given system roles (super_admin / admin / staff)."""
+def require_system_role(*roles: SystemRole, admin_access: bool = True) -> Callable[[User], User]:
+    """Restrict an endpoint to the given system roles (super_admin / admin / staff).
+
+    A staff user whose role has Admin Access passes an Admin guard too, unless the
+    guard is built with admin_access=False (Plans / Billing and Roles)."""
 
     allowed = {r.value for r in roles}
 
     def _guard(user: User = Depends(get_current_user)) -> User:
-        if user.effective_system_role not in allowed:
+        if user.effective_system_role not in allowed and not (
+            admin_access and SystemRole.ADMIN.value in allowed and _admin_access(user)
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You do not have permission to perform this action",
@@ -115,13 +120,24 @@ def require_roles(*roles: UserRole) -> Callable[[User], User]:
     return _guard
 
 
+def _admin_access(user: User) -> bool:
+    from app.services import role_service
+    return role_service.has_admin_access(user)
+
+
 def has_permission(db: Session, user: User, module: str, action: str) -> bool:
-    """True when the user's role matrix grants module.action (admin/super_admin always)."""
+    """True when the user's role matrix grants module.action (admin/super_admin always;
+    a role with Admin Access too, for every module but Roles). Split-out per-screen
+    modules fall back to their old module while the role has no row for them."""
+    from app.core.permissions import ADMIN_ACCESS_EXCLUDED_MODULES, grants
+
     if user.effective_system_role in (SystemRole.ADMIN.value, SystemRole.SUPER_ADMIN.value):
         return True
     role = db.get(Role, user.role_id) if user.role_id else None
+    if role is not None and role.admin_access and module not in ADMIN_ACCESS_EXCLUDED_MODULES:
+        return True
     perms = (role.permissions if role else {}) or {}
-    return bool(perms.get(module, {}).get(action, False))
+    return grants(perms, module, action)
 
 
 def user_has_any_permission(db: Session, user: User, pairs: tuple[tuple[str, str], ...]) -> bool:
@@ -136,8 +152,9 @@ def user_has_any_permission(db: Session, user: User, pairs: tuple[tuple[str, str
             legacy = UserRole(user.role) if user.role else None
         except ValueError:
             legacy = None
+        from app.core.permissions import grants
         matrix = default_role_matrices().get(STAFF_ROLE_NAME.get(legacy, ""), {})
-        return any(matrix.get(module, {}).get(action) for module, action in pairs)
+        return any(grants(matrix, module, action) for module, action in pairs)
     return False
 
 
@@ -156,7 +173,8 @@ def require_any_permission(*pairs: tuple[str, str]) -> Callable[[User], User]:
 
 
 # Screens that filter by category / brand / user (GST Summary, Financial Reports, invoices).
-FILTER_OPTION_READERS = (("products", "view"), ("reports", "view"), ("gst", "view"), ("invoices", "view"))
+FILTER_OPTION_READERS = (("products", "view"), ("reports", "view"), ("gst", "view"), ("invoices", "view"),
+                         ("brands", "view"), ("categories", "view"))
 
 # Product picker for report / invoice filters.
 PRODUCT_OPTION_READERS = (("products", "view"), ("reports", "view"), ("invoices", "view"))

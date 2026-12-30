@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.files import delete_replaced_file, normalize_file_url, save_upload
-from app.core.deps import get_current_user, require_any_permission, require_system_role, require_unlocked_org
+from app.core.deps import get_current_user, require_any_permission, require_permission, require_system_role, require_unlocked_org
 from app.core import reference_data as R
 from app.core.reference_data import (
     BANK_NAMES,
@@ -42,6 +42,7 @@ from app.services import (
     numbering_service,
     org_service,
     overview_service,
+    role_service,
     storage_service,
 )
 
@@ -112,7 +113,8 @@ def my_organization_storage_usage(
 @router.post("/upgrade-request", response_model=OrganizationOut)
 def request_upgrade(
     payload: UpgradeRequest,
-    admin: User = Depends(require_system_role(SystemRole.ADMIN)),
+    # Plans / Billing: a real Admin only, never a role with Admin Access.
+    admin: User = Depends(require_system_role(SystemRole.ADMIN, admin_access=False)),
     db: Session = Depends(get_db),
 ) -> object:
     """Admin submits an upgrade request. Allowed even while locked — this is how a
@@ -169,7 +171,7 @@ def get_company_settings(
     """Full company profile for the Company Settings page (Admin). Anyone else who can view
     invoices gets only what an invoice preview / print shows (name, address, GST / PAN, contact,
     logo, signature); every other field is empty for them."""
-    if user.effective_system_role in (SystemRole.ADMIN.value, SystemRole.SUPER_ADMIN.value):
+    if role_service.is_full_access(user):
         return _admin_org(user, db)
     org = user.organization
     if org is None:
@@ -570,7 +572,8 @@ def get_field_settings(
 @router.put("/settings/fields", dependencies=[Depends(require_unlocked_org)], response_model=FieldSettingsOut)
 def update_field_settings(
     payload: FieldSettingsUpdate,
-    admin: User = Depends(_ADMIN),
+    # Object Fields screen: Admin, or a role with Object Fields > Edit (client points 1229).
+    admin: User = Depends(require_permission("object_fields", "edit")),
     db: Session = Depends(get_db),
 ) -> dict:
     """Show or hide optional fields -- send only the ones being changed.

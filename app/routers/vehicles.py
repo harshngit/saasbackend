@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.core import partner_scope
 from app.core.database import get_db
-from app.core.deps import require_entitlement, require_permission, require_unlocked_org
+from app.core.deps import require_any_permission, require_entitlement, require_permission, require_unlocked_org
 from app.core.pagination import paginate
 from app.core.sorting import apply_sorting
 from app.models import Delivery, User, Vehicle, VehicleAssignmentHistory, VehicleLoading
@@ -35,10 +35,13 @@ router = APIRouter(
     dependencies=[Depends(require_entitlement("sales.vehicles"))],
 )
 
-_view = require_permission("vehicle_stock", "view")
-_create = require_permission("vehicle_stock", "create")
-_edit = require_permission("vehicle_stock", "edit")
-_delete = require_permission("vehicle_stock", "delete")
+# Vehicles screen = `vehicles` module (was vehicle_stock until client points 1229). The
+# list and detail also serve the Vehicle Loading screen's vehicle picker.
+_view = require_permission("vehicles", "view")
+_pick = require_any_permission(("vehicles", "view"), ("vehicle_loading", "view"))
+_create = require_permission("vehicles", "create")
+_edit = require_permission("vehicles", "edit")
+_delete = require_permission("vehicles", "delete")
 
 VEHICLE_SORTABLE_FIELDS = {
     "vehicle_number": Vehicle.vehicle_number,
@@ -112,7 +115,7 @@ def list_vehicles(
     is_active: bool | None = Query(default=None),
     status_filter: str | None = Query(default=None, alias="status"),
     default_driver_id: str | None = Query(default=None),
-    user: User = Depends(_view),
+    user: User = Depends(_pick),
     db: Session = Depends(get_db),
 ) -> PaginatedResponse[VehicleOut]:
     query = db.query(Vehicle).filter(Vehicle.organization_id == _org_id(user))
@@ -211,7 +214,7 @@ def create_vehicle(
 
 @router.get("/{vehicle_id}", response_model=VehicleOut)
 def get_vehicle(
-    vehicle_id: str, user: User = Depends(_view), db: Session = Depends(get_db)
+    vehicle_id: str, user: User = Depends(_pick), db: Session = Depends(get_db)
 ) -> VehicleOut:
     vehicle = _owned(db, vehicle_id, _org_id(user), user)
     return _vehicle_out(vehicle)

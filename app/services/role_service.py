@@ -169,10 +169,24 @@ def default_role_for_legacy(db: Session, organization_id: str, legacy_role: User
 # so /auth/me, the permission guard and the list-scoping helper never disagree.
 
 
+def is_admin(user) -> bool:  # noqa: ANN001
+    """A real Admin / Super Admin (not a role with Admin Access)."""
+    return user.effective_system_role in ("admin", "super_admin")
+
+
+def has_admin_access(user) -> bool:  # noqa: ANN001
+    """A staff user whose role is marked Admin Access (client points 1229, feature 5)."""
+    role = getattr(user, "role_detail", None)
+    return bool(role is not None and getattr(role, "admin_access", False)
+                and role.organization_id == user.organization_id)
+
+
 def is_full_access(user) -> bool:  # noqa: ANN001
     """Admins and the platform Super Admin are not permission-checked inside their
-    own scope — an Admin owns their firm."""
-    return user.effective_system_role in ("admin", "super_admin")
+    own scope — an Admin owns their firm. A role with Admin Access counts too (it can do
+    everything an Admin can except Plans / Billing and Roles, which check is_admin or
+    require_system_role(..., admin_access=False))."""
+    return is_admin(user) or has_admin_access(user)
 
 
 def role_for(db: Session, user) -> Role | None:  # noqa: ANN001
@@ -185,12 +199,23 @@ def role_for(db: Session, user) -> Role | None:  # noqa: ANN001
 def effective_permissions(db: Session, user) -> dict:  # noqa: ANN001
     """The permission matrix to enforce and to report on /auth/me. An Admin gets
     every module/action so callers can read one field for any kind of user."""
-    from app.core.permissions import full_access_matrix
+    from app.core.permissions import (
+        ACTIONS, ADMIN_ACCESS_EXCLUDED_MODULES, effective_matrix, full_access_matrix, grants)
 
-    if is_full_access(user):
+    if is_admin(user):
         return full_access_matrix()
     role = role_for(db, user)
-    return (role.permissions if role is not None else {}) or {}
+    perms = (role.permissions if role is not None else {}) or {}
+    if has_admin_access(user):
+        matrix = full_access_matrix()
+        for module in ADMIN_ACCESS_EXCLUDED_MODULES:
+            row = {a: grants(perms, module, a) for a in ACTIONS}
+            if any(row.values()):
+                matrix[module] = row
+            else:
+                matrix.pop(module, None)
+        return matrix
+    return effective_matrix(perms)
 
 
 def data_scope(db: Session, user) -> str:  # noqa: ANN001

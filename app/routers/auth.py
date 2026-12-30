@@ -611,7 +611,10 @@ def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)) ->
         name=user.name,
         role=role,
         permissions=role_service.effective_permissions(db, user),
-        full_access=role_service.is_full_access(user),
+        # A real Admin only: a role with Admin Access reads its rights from `permissions`
+        # (everything but Roles) and role.admin_access -- it still has no Plans / Billing / Roles.
+        full_access=role_service.is_admin(user),
+        admin_access=role_service.has_admin_access(user),
         data_scope=role_service.data_scope(db, user),
         phone_verified=bool(user.phone_verified),
         user=user,

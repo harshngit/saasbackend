@@ -22,7 +22,8 @@ logger = logging.getLogger("crm.billing")
 
 router = APIRouter(prefix="/billing", tags=["billing"])
 
-_ADMIN = require_system_role(SystemRole.ADMIN)
+# Plans / Billing: a real Admin only, never a role with Admin Access (client points 1229).
+_ADMIN = require_system_role(SystemRole.ADMIN, admin_access=False)
 
 _NOT_CONFIGURED = HTTPException(
     status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Online payment not configured"

@@ -177,7 +177,8 @@ def delete_file(
     # per-field routes) is never guessed: Admin only.
     if user.organization_id is not None and stored.organization_id != user.organization_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
-    if user.effective_system_role not in ("admin", "super_admin") and (
+    from app.services import role_service
+    if not role_service.is_full_access(user) and (
             stored.uploaded_by_user_id is None or stored.uploaded_by_user_id != user.id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                             detail="You can only delete files you uploaded")

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.core import scoping
 from app.core.locking import lock_owned
 from app.core.database import get_db
-from app.core.deps import get_current_user, require_entitlement, require_permission, require_unlocked_org
+from app.core.deps import get_current_user, require_any_permission, require_entitlement, require_permission, require_unlocked_org
 from app.core.sorting import apply_sorting
 from app.models import (
     Delivery,
@@ -53,9 +53,17 @@ router = APIRouter(
     dependencies=[Depends(require_entitlement("sales.vehicle_stock"))],
 )
 
-_view = require_permission("vehicle_stock", "view")
-_create = require_permission("vehicle_stock", "create")
-_edit = require_permission("vehicle_stock", "edit")
+# Client points 1229: Vehicle Loading (load / extra load / edit lines / confirm / reconcile)
+# = `vehicle_loading`; submitting the run's returns = `end_of_day`; reading runs is either
+# the Vehicle Stock or the Vehicle Loading screen; closure history also Vehicle Closures.
+# Roles with no row for a split-out module keep their old Vehicle Stock right
+# (app.core.permissions.LEGACY_SOURCES). Approve / reject / pending: vehicle_closure_service.
+_view = require_any_permission(("vehicle_stock", "view"), ("vehicle_loading", "view"))
+_create = require_permission("vehicle_loading", "create")
+_edit = require_permission("vehicle_loading", "edit")
+_end_of_day = require_permission("end_of_day", "edit")
+_closure_view = require_any_permission(("vehicle_loading", "view"), ("vehicle_closures", "view"),
+                                       ("vehicle_stock", "view"))
 
 VEHICLE_LOADING_SORTABLE_FIELDS = {
     "date": VehicleLoading.date,
@@ -617,7 +625,7 @@ def edit_load(
 def record_returns(
     id: str,
     payload: EndOfDayBody | None = None,
-    user: User = Depends(_edit),
+    user: User = Depends(_end_of_day),
     _unlocked: User = Depends(require_unlocked_org),
     db: Session = Depends(get_db),
 ) -> VehicleLoading:
@@ -684,7 +692,7 @@ def reject_closure(
 @router.get("/{id}/closures", response_model=list[VehicleClosureOut])
 def closure_history(
     id: str,
-    user: User = Depends(_view),
+    user: User = Depends(_closure_view),
     db: Session = Depends(get_db),
 ) -> list:
     """Every closure submission of the run, newest first."""

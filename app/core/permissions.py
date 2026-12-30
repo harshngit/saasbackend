@@ -45,7 +45,63 @@ MODULES: list[str] = [
     "supplier_payments",
     "accounts_payable",
     "purchase_returns",
+    # One row per sidebar screen (client points 1229, feature 4). Each was gated on a
+    # broader module before; LEGACY_SOURCES says which, for roles not yet given the row.
+    "brands",
+    "categories",
+    "warehouses",
+    "vehicles",
+    "vehicle_loading",
+    "vehicle_closures",
+    "end_of_day",
+    "day_end",
+    "day_end_approvals",
+    "sales_overview",
+    "audit_log",
+    "profit_loss",
+    "balance_sheet",
+    "cash_flow",
+    "receivables",
+    "roles",
+    "object_fields",
+    "appearance",
 ]
+
+# Per-screen modules split out of a broader one, and the module a role's right was read
+# from before the split. A role whose stored matrix has no row for the new module (one not
+# yet saved through the Roles screen since the split, and not run through migration
+# c1d2e3f4a5b8) is judged by the old module, so nobody silently loses a screen. Once a row
+# is stored -- even all-false -- it alone decides. roles / object_fields / appearance /
+# audit_log were Admin-only before, so they have no source: absent means no access.
+LEGACY_SOURCES: dict[str, str] = {
+    "brands": "products",
+    "categories": "products",
+    "warehouses": "inventory",
+    "vehicles": "vehicle_stock",
+    "vehicle_loading": "vehicle_stock",
+    "vehicle_closures": "vehicle_stock",
+    "end_of_day": "vehicle_stock",
+    "day_end": "deliveries",
+    "day_end_approvals": "deliveries",
+    "sales_overview": "reports",
+    "profit_loss": "reports",
+    "balance_sheet": "reports",
+    "cash_flow": "reports",
+    "receivables": "reports",
+    "purchase_returns": "purchases",
+}
+# Single actions read from a different module than the row's source.
+LEGACY_ACTION_SOURCES: dict[tuple[str, str], tuple[str, str]] = {
+    # Closure approval was Deliveries > Approve (vehicle_closure_service.is_reviewer).
+    ("vehicle_closures", "approve"): ("deliveries", "approve"),
+}
+# Admin Access grants every module but these (Plans / Billing are not modules: their
+# routes use require_system_role(..., admin_access=False)).
+ADMIN_ACCESS_EXCLUDED_MODULES: frozenset[str] = frozenset({"roles"})
+
+# Modules whose all-false row is kept when a role is saved: storing the row is what
+# switches the role from the legacy fallback to the explicit choice.
+EXPLICIT_MODULES: frozenset[str] = frozenset(LEGACY_SOURCES) | {"roles", "object_fields", "appearance", "audit_log"}
 
 # Friendlier names callers may send for a module, mapped to its canonical key. The
 # Roles screen can post "orders" and still be granting sales_orders.
@@ -70,7 +126,6 @@ MODULE_ALIASES: dict[str, str] = {
     "returns": "sales_returns",
     "stock": "inventory",
     "staff": "users",
-    "roles": "users",
     "visit": "visits",
     "followup": "follow_ups",
     "follow_up": "follow_ups",
@@ -113,6 +168,24 @@ MODULE_LABELS: dict[str, str] = {
     "supplier_invoices": "Supplier Invoices",
     "supplier_payments": "Supplier Payments",
     "accounts_payable": "Accounts Payable",
+    "brands": "Brands",
+    "categories": "Categories",
+    "warehouses": "Warehouses",
+    "vehicles": "Vehicles",
+    "vehicle_loading": "Vehicle Loading",
+    "vehicle_closures": "Vehicle Closures",
+    "end_of_day": "End of Day",
+    "day_end": "Day End",
+    "day_end_approvals": "Day End Approvals",
+    "sales_overview": "Sales Overview",
+    "audit_log": "Audit Log",
+    "profit_loss": "Profit & Loss",
+    "balance_sheet": "Balance Sheet",
+    "cash_flow": "Cash Flow",
+    "receivables": "Receivables",
+    "roles": "Roles",
+    "object_fields": "Object Fields",
+    "appearance": "Appearance",
 }
 ACTION_LABELS: dict[str, str] = {
     "view": "View",
@@ -240,11 +313,38 @@ def normalize_permissions(permissions: dict | None) -> dict[str, dict[str, bool]
         if key not in MODULES or not isinstance(actions, dict):
             continue
         row = {action: bool(actions.get(action, False)) for action in ACTIONS}
-        if any(row.values()):  # skip all-false modules
+        if any(row.values()) or key in EXPLICIT_MODULES:  # skip all-false modules
             # An alias and its canonical key in the same body merge rather than
             # one overwriting the other.
             merged = result.get(key, {a: False for a in ACTIONS})
             result[key] = {a: merged[a] or row[a] for a in ACTIONS}
+    return result
+
+
+def grants(perms: dict | None, module: str, action: str) -> bool:
+    """module.action in a stored matrix, with the legacy fallback for split-out modules."""
+    perms = perms or {}
+    row = perms.get(module)
+    if isinstance(row, dict):
+        return bool(row.get(action, False))
+    source = LEGACY_ACTION_SOURCES.get((module, action))
+    if source is None and module in LEGACY_SOURCES:
+        source = (LEGACY_SOURCES[module], action)
+    if source is None:
+        return False
+    return bool((perms.get(source[0]) or {}).get(source[1], False))
+
+
+def effective_matrix(perms: dict | None) -> dict[str, dict[str, bool]]:
+    """The stored matrix plus the rows the legacy fallback grants, as /auth/me reports it
+    (so the sidebar shows exactly the screens the API lets through)."""
+    result = {k: dict(v) for k, v in (perms or {}).items() if isinstance(v, dict)}
+    for module in EXPLICIT_MODULES:
+        if module in result:
+            continue
+        row = {a: grants(perms, module, a) for a in ACTIONS}
+        if any(row.values()):
+            result[module] = row
     return result
 
 

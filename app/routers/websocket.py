@@ -67,7 +67,8 @@ async def websocket_endpoint(
 
         # Resolve permissions
         permissions: set[str] | None = None
-        if user.effective_system_role not in (SystemRole.ADMIN.value, SystemRole.SUPER_ADMIN.value):
+        from app.services import role_service
+        if not role_service.is_full_access(user):
             role = db.get(Role, user.role_id) if user.role_id else None
             permissions = set()
             if role and role.permissions:

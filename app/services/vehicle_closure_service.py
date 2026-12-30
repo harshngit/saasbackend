@@ -64,8 +64,9 @@ def _conflict(code: str, message: str) -> HTTPException:
 
 
 def is_reviewer(db: Session, user: User) -> bool:
-    """Admin (full access), a role with Deliveries > Approve (the right that approves
-    collections and Day-Ends), or the Accountant role (default or legacy)."""
+    """Admin (full access, Admin Access roles included), a role with Vehicle Closures >
+    Approve, or the Accountant role (default or legacy). Never a Delivery Partner unless
+    their role has Admin Access."""
     from app.models import UserRole
     from app.services import role_service
     from app.core.deps import has_permission
@@ -82,7 +83,9 @@ def is_reviewer(db: Session, user: User) -> bool:
     role = role_service.role_for(db, user)
     if role is not None and (role.name or "").strip().lower() == "accountant":
         return True
-    return has_permission(db, user, "deliveries", "approve")
+    # Vehicle Closures > Approve (client points 1229); a role with no Vehicle Closures row
+    # is judged by Deliveries > Approve, as before (app.core.permissions.LEGACY_ACTION_SOURCES).
+    return has_permission(db, user, "vehicle_closures", "approve")
 
 
 def require_reviewer(db: Session, user: User) -> None:

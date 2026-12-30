@@ -76,7 +76,8 @@ def _aware(value: datetime | None) -> datetime | None:
 
 
 def is_org_admin(user: User) -> bool:
-    return user.effective_system_role == SystemRole.ADMIN.value
+    from app.services import role_service
+    return user.effective_system_role == SystemRole.ADMIN.value or role_service.has_admin_access(user)
 
 
 def is_platform_user(user: User | None) -> bool:

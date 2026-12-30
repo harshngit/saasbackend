@@ -37,10 +37,10 @@ router = APIRouter(
 )
 
 # Categories are part of product management — gated by the `products` module.
-_view = require_permission("products", "view")
-_create = require_permission("products", "create")
-_edit = require_permission("products", "edit")
-_delete = require_permission("products", "delete")
+_view = require_permission("categories", "view")
+_create = require_permission("categories", "create")
+_edit = require_permission("categories", "edit")
+_delete = require_permission("categories", "delete")
 
 
 def _org_id(user: User) -> str:
