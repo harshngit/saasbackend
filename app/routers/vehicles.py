@@ -179,6 +179,7 @@ def create_vehicle(
     db.flush()
 
     if vehicle.default_driver_id:
+        _clear_runs_for_reassignment(db, user, org_id, vehicle.id, vehicle.default_driver_id, None)
         assignment = VehicleAssignmentHistory(
             organization_id=org_id,
             vehicle_id=vehicle.id,
@@ -191,6 +192,36 @@ def create_vehicle(
     db.commit()
     db.refresh(vehicle)
     return _vehicle_out(vehicle)
+
+
+def _clear_runs_for_reassignment(db: Session, user: User, org_id: str, vehicle_id: str | None,
+                                 new_driver_id: str | None, old_driver_id: str | None) -> None:
+    """A partner's assigned vehicle is about to change. Their open run on the vehicle they
+    lose is closed automatically when settled (nothing left on it, no delivery out); one
+    still holding stock or with deliveries out refuses the change with 409
+    VEHICLE_SESSION_CONFLICT naming it. Stock is never moved between vehicles."""
+    from app.services import vehicle_closure_service as vcs
+
+    def _message(partner_id: str, run) -> str:  # noqa: ANN001
+        partner = db.get(User, partner_id)
+        who = partner.name if partner is not None else "This delivery partner"
+        return (f"{who} still has an open vehicle run (session {run.id}) with "
+                f"{vcs.remaining_units(run)} unit(s) on the vehicle and "
+                f"{vcs.open_delivery_count(db, run)} delivery(ies) out. Close that run "
+                f"(end of day + approval) before changing their vehicle.")
+
+    if new_driver_id:
+        run = vcs.active_run(db, org_id, new_driver_id)
+        if run is not None and run.vehicle_id and run.vehicle_id != vehicle_id:
+            if not vcs.is_settled(db, run):
+                raise vcs.session_conflict(db, run, vehicle_id, _message(new_driver_id, run))
+            vcs.auto_close_settled(db, user, run, "the partner's vehicle was changed")
+    if old_driver_id and vehicle_id and old_driver_id != new_driver_id:
+        run = vcs.active_run(db, org_id, old_driver_id)
+        if run is not None and run.vehicle_id == vehicle_id:
+            if not vcs.is_settled(db, run):
+                raise vcs.session_conflict(db, run, None, _message(old_driver_id, run))
+            vcs.auto_close_settled(db, user, run, "the vehicle was taken off the partner")
 
 
 @router.get("/{vehicle_id}", response_model=VehicleOut)
@@ -268,6 +299,9 @@ def update_vehicle(
                 )
         if new_driver_id != old_driver_id:
             driver_changed = True
+
+    if driver_changed:
+        _clear_runs_for_reassignment(db, user, org_id, vehicle.id, new_driver_id, old_driver_id)
 
     # Update model attributes
     for field, value in data.items():
