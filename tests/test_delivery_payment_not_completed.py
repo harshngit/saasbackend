@@ -193,12 +193,13 @@ def test_bill_variable_order_total_and_balance_differ(wa):
     pay = client.post(f"/orders/{order['id']}/payments", json={"amount": 500, "payment_method": "cash"},
                       headers=f["h"])
     assert pay.status_code == 200, pay.text  # paid earlier on the order, nothing on this delivery
-    # Confirm now: something was paid on the order, so no automatic bill -- the action sends it.
+    # Confirm now: an earlier payment does not stop the automatic bill (it shows the balance);
+    # the action afterwards is idempotent and sends nothing more.
     with SessionLocal() as db:
         line = db.get(Delivery, delivery_id).items[0].id
     assert client.post(f"/deliveries/{delivery_id}/confirm", json={"items": [
         {"delivery_item_id": line, "delivered_quantity": 2}]}, headers=partner["h"]).status_code == 200
-    assert _bill_calls(wa) == []
+    assert len(_bill_calls(wa)) == 1
     r = _act(delivery_id, partner["h"])
     assert r.status_code == 200, r.text
     assert r.json()["total_amount"] == 2000 and r.json()["balance_due"] == 1500

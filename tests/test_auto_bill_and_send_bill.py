@@ -1,7 +1,7 @@
 """Bug 1 (client points 2026-12-29): the BILL goes out automatically, plus a manual Send Bill.
 
-Automatic: a delivery confirmed delivered / partially delivered, nothing collected on it,
-nothing paid on the order and a balance due -> the same BILL as
+Automatic: a delivery confirmed delivered / partially delivered, nothing collected on it and
+a balance due on the order (an earlier payment / advance does not stop it) -> the same BILL as
 POST /deliveries/{id}/payment-not-completed, once per delivery, after the commit; it never
 fails the confirm. Manual: POST /orders/{id}/whatsapp/bill (alias /orders/{id}/send-bill),
 Send Invoice's permission, always sends. MSG91 mocked at the HTTP boundary; sends inline."""
@@ -69,6 +69,47 @@ def test_no_bill_when_something_was_collected(wa):
     f = _firm()
     partner = _partner(f)
     order, delivery_id = _delivered(f, partner, payment=500)
+    assert _auto(order["id"]) == [] and _bill_calls(wa) == []
+
+
+def test_auto_bill_when_an_advance_was_paid_earlier_and_a_balance_is_due(wa):
+    f = _firm()
+    partner = _partner(f)
+    order, delivery_id = _delivered(f, partner, confirm=False)
+    pay = client.post(f"/orders/{order['id']}/payments", json={"amount": 500, "payment_method": "cash"},
+                      headers=f["h"])
+    assert pay.status_code == 200, pay.text
+    assert _confirm(delivery_id, partner, 2).status_code == 200
+    rows = _auto(order["id"])
+    assert len(rows) == 1 and rows[0].status == "sent" and rows[0].payment_id == delivery_id
+    calls = _bill_calls(wa)
+    assert len(calls) == 1
+    comps = calls[0]["payload"]["template"]["to_and_components"][0]["components"]
+    assert comps["body_5"]["value"] == "1,500.00"          # the balance after the advance
+    # Repeating the confirm is a replay: still one automatic bill.
+    assert _confirm(delivery_id, partner, 2).status_code == 200
+    assert len(_auto(order["id"])) == 1 and len(_bill_calls(wa)) == 1
+
+
+def test_no_bill_when_the_balance_is_zero_after_an_advance(wa):
+    f = _firm()
+    partner = _partner(f)
+    order, delivery_id = _delivered(f, partner, confirm=False)
+    for amount in (500, 1500):
+        assert client.post(f"/orders/{order['id']}/payments", json={"amount": amount, "payment_method": "cash"},
+                           headers=f["h"]).status_code == 200
+    assert _confirm(delivery_id, partner, 2).status_code == 200
+    assert _auto(order["id"]) == [] and _bill_calls(wa) == []
+
+
+def test_no_bill_when_collected_at_this_delivery_after_an_advance(wa):
+    f = _firm()
+    partner = _partner(f)
+    order, delivery_id = _delivered(f, partner, confirm=False)
+    assert client.post(f"/orders/{order['id']}/payments", json={"amount": 500, "payment_method": "cash"},
+                       headers=f["h"]).status_code == 200
+    r = _confirm(delivery_id, partner, 2, payment=300)          # part collected now, balance still due
+    assert r.status_code == 200, r.text
     assert _auto(order["id"]) == [] and _bill_calls(wa) == []
 
 

@@ -188,8 +188,8 @@ def auto_bill_skip_reason(db: Session, order, delivery) -> str | None:  # noqa: 
     ).scalar() or 0.0
     if float(collected) > 0.009:
         return "collected on the delivery"
-    if _paid(db, order) > 0.009:
-        return "something was paid on the order"
+    # An earlier payment or advance on the order does not stop the bill (Sushil, 1229):
+    # the bill shows the balance still due.
     if bill_figures(db, order)[1] <= 0.009:
         return "nothing due"
     return None
