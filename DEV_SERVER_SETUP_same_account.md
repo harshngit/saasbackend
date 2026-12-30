@@ -9,7 +9,7 @@ Rules:
 - **Never run a plain `npx wrangler ...` from the repo root.** That uses `wrangler.jsonc`, which is production.
 - All work happens from branch `dev`.
 - Never reuse a production value: not the DATABASE_URL, R2 keys, JWT_SECRET, FIELD_ENCRYPTION_KEY or Razorpay keys.
-- No MSG91, Firebase push or WhatsApp on dev.
+- No MSG91 OTP SMS and no Firebase push on dev. Customer WhatsApp (receipts, bills, invoices) is ON since 2026-12-30: it needs the secrets `MSG91_AUTH_KEY` and `MSG91_WHATSAPP_NUMBER` (set with `-Secret`), and it messages the real phone numbers stored in the dev database.
 - Secret values are typed only at hidden prompts. They never go in files, chat or WhatsApp.
 
 **Why `-AllowDirty`:** this checkout has one local, uncommitted edit, a comment-only change in
@@ -109,7 +109,7 @@ $env:DEV_DB_USERNAME = "<role username from PlanetScale Settings > Roles>"
    - Upload a file and check it lands in the `crm-saas-dev-files` bucket.
    - Forgot-password returns the reset token in the response, because EXPOSE_RESET_TOKEN is on and dev sends no email.
    - A paid plan opens a Razorpay **test** checkout. The Free plan answers 400 "This plan needs no payment" once the F patch is in.
-   - Confirm no WhatsApp, SMS or push is sent.
+   - Confirm no SMS or push is sent. WhatsApp goes only to the customers of the orders you test.
 
 ## Wrangler prompts: how to answer
 

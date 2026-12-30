@@ -28,13 +28,18 @@
   // No "triggers": no keep-warm cron on dev (it sleeps; the first call after idle is a cold start).
 
   // Plain vars, not secrets: set on every deploy, so they cannot be forgotten.
-  // No MSG91_* vars at all: dev never sends OTP SMS or WhatsApp.
+  // No MSG91 OTP vars: dev never sends OTP SMS. WhatsApp: see WHATSAPP_ENABLED below.
   // Secrets (DATABASE_URL, JWT_SECRET, R2_*, RAZORPAY_* ...) are set only with
   // scripts/deploy_dev.ps1 -Secret NAME and never appear in this file.
   "vars": {
     "ENABLE_DOCS": "true",
     "RUN_STARTUP_MIGRATIONS": "false",
-    "WHATSAPP_ENABLED": "false",
+    // Customer WhatsApp ON (2026-12-30), same templates as production. Sends only once the
+    // secrets MSG91_AUTH_KEY and MSG91_WHATSAPP_NUMBER are set (deploy_dev.ps1 -Secret).
+    "WHATSAPP_ENABLED": "true",
+    "MSG91_WA_NAMESPACE": "c7ddacff_b771_4f4f_9cb3_a8bc648642f1",
+    "MSG91_WA_RECEIPT_BODY_VARS": "customer_name,amount,order_number,payment_date,store_name",
+    "MSG91_WA_BILL_TEMPLATE": "delivery_payment_pending_bill",
     "PUSH_NOTIFICATIONS_ENABLED": "false",
     // DEV ONLY: /auth/forgot-password returns the reset token, because dev sends no email.
     "EXPOSE_RESET_TOKEN": "true",

@@ -7,7 +7,7 @@
 #   2. refuses unless wrangler.dev.jsonc exists, parses it as JSON (comments stripped) and
 #      requires its "name" to be exactly crm-saas-backend-dev (and never crm-saas-backend,
 #      bsmart-backend or bsmart-backend-dev), plus the dev entry file, dev class, no routes,
-#      no cron, no "env" sections, no MSG91 / WhatsApp / push configuration;
+#      no cron, no "env" sections, no MSG91 OTP / push configuration (WhatsApp: allowed vars only);
 #   3. runs "npx wrangler whoami", prints the account and the worker name, and waits for
 #      you to type DEV.
 # Every wrangler command passes -c wrangler.dev.jsonc. The config path is fixed: the script
@@ -65,7 +65,8 @@ $DevBucket = "crm-saas-dev-files"
 $ProdHosts = @("crm-saas.asynk.in", "api.asynk.in", "crm-saas-backend.bsmart.workers.dev")
 
 # Secrets the dev worker may have. Values are never printed. Not here on purpose:
-# MSG91_* (no OTP SMS, no WhatsApp), FIREBASE_* (no push), SMTP_* / EMAIL_* (no real email;
+# MSG91_OTP_* (no OTP SMS; MSG91_AUTH_KEY + MSG91_WHATSAPP_NUMBER are allowed for WhatsApp,
+# 2026-12-30), FIREBASE_* (no push), SMTP_* / EMAIL_* (no real email;
 # EXPOSE_RESET_TOKEN=true instead), and everything set as a plain var in wrangler.dev.jsonc
 # (a name cannot be both a var and a secret).
 $AllowedSecrets = @(
@@ -75,7 +76,8 @@ $AllowedSecrets = @(
     "R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_NAME",
     "RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET",
     "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REDIRECT_URI",
-    "CLIENT_IP_HEADER", "LOG_LEVEL"
+    "CLIENT_IP_HEADER", "LOG_LEVEL",
+    "MSG91_AUTH_KEY", "MSG91_WHATSAPP_NUMBER"
 )
 $ForbiddenSecretPrefixes = @("MSG91_", "FIREBASE_", "WHATSAPP_", "PUSH_")
 # Secrets -GenerateSecret may create. Formats: see New-DevSecretValue.
@@ -85,7 +87,11 @@ $GeneratableSecrets = @("JWT_SECRET", "FIELD_ENCRYPTION_KEY")
 $DeletableSecrets = @("RAZORPAY_WEBHOOK_SECRET")
 # Names that must not appear anywhere in the parsed wrangler.dev.jsonc (vars, bindings, ...).
 $ForbiddenConfigPrefixes = @("MSG91_", "FIREBASE_", "WHATSAPP_")
-$AllowedConfigNames = @("WHATSAPP_ENABLED")
+# Customer WhatsApp on dev (2026-12-30): these plain vars only (templates, as production).
+$AllowedConfigNames = @("WHATSAPP_ENABLED", "MSG91_WA_NAMESPACE", "MSG91_WA_LANGUAGE",
+    "MSG91_WA_INVOICE_TEMPLATE", "MSG91_WA_INVOICE_BODY_VARS",
+    "MSG91_WA_RECEIPT_TEMPLATE", "MSG91_WA_RECEIPT_BODY_VARS",
+    "MSG91_WA_BILL_TEMPLATE", "MSG91_WA_BILL_BODY_VARS")
 
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
@@ -191,12 +197,11 @@ function Assert-DevConfigObject($cfg) {
         if (Has-Property $b "script_name") { throw "$Config binds a Durable Object of another worker (script_name). Stopping." }
     }
 
-    # No MSG91 / Firebase / WhatsApp configuration on dev (WHATSAPP_ENABLED alone is allowed,
-    # and must be "false", below).
+    # No MSG91 OTP / Firebase configuration on dev; WhatsApp only through $AllowedConfigNames.
     $forbidden = @(Find-ForbiddenConfigNames $cfg "")
     if ($forbidden.Count -gt 0) { throw "$Config configures MSG91 / Firebase / WhatsApp, which dev never uses: $($forbidden -join '; '). Stopping." }
     $vars = $cfg.vars
-    if ([string]$vars.WHATSAPP_ENABLED -ne "false") { throw "WHATSAPP_ENABLED must be ""false"" on dev. Stopping." }
+    if (@("true", "false") -cnotcontains [string]$vars.WHATSAPP_ENABLED) { throw "WHATSAPP_ENABLED must be ""true"" or ""false"" on dev. Stopping." }
     if ([string]$vars.PUSH_NOTIFICATIONS_ENABLED -ne "false") { throw "PUSH_NOTIFICATIONS_ENABLED must be ""false"" on dev. Stopping." }
     if ([string]$vars.PUBLIC_BASE_URL -ne $DevUrl) { throw "PUBLIC_BASE_URL must be $DevUrl. Stopping." }
 }
@@ -412,7 +417,7 @@ $cfg = Get-DevConfig
 if ($Secret) {
     # Name checks first, before any login check or prompt.
     foreach ($p in $ForbiddenSecretPrefixes) {
-        if ($Secret.StartsWith($p)) { throw "'$Secret' is not allowed on dev ($($p)* is never configured on dev). Stopping." }
+        if ($Secret.StartsWith($p) -and $AllowedSecrets -cnotcontains $Secret) { throw "'$Secret' is not allowed on dev ($($p)* is never configured on dev). Stopping." }
     }
     if ($AllowedSecrets -cnotcontains $Secret) { throw "'$Secret' is not an allowed dev secret. Allowed: $($AllowedSecrets -join ', ')." }
     if (Has-Property $cfg.vars $Secret) { throw "'$Secret' is a plain var in $Config; change it there, not as a secret. Stopping." }
