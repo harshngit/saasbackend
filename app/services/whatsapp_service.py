@@ -8,7 +8,8 @@ When they go out:
   partially delivered, nothing was collected on it, nothing has been paid on the order and
   a balance is due (checked after the confirm commits). At most once per delivery, shared
   with POST /deliveries/{id}/payment-not-completed. Manual: POST /orders/{id}/whatsapp/bill
-  (also /orders/{id}/send-bill) always sends again.
+  (also /orders/{id}/send-bill) sends again, but only once the order is delivered or
+  partially delivered and a balance is due (409 NOT_DELIVERED / NOTHING_DUE otherwise).
 - Invoice: only when a user presses Send (POST /orders/{id}/whatsapp/invoice or
   POST /delivery/orders/{id}/whatsapp/invoice), default the order's latest invoice.
   The automatic send below runs only when WHATSAPP_AUTO_SEND_INVOICES is on (default off):
@@ -199,6 +200,20 @@ def _bill_lock(delivery_id: str) -> threading.Lock:
 
 
 BILL_DELIVERED_STATES = ("delivered", "partially_delivered")
+
+
+def order_delivered(db: Session, order) -> bool:  # noqa: ANN001
+    """The goods (or some of them) have reached the customer: the order's fulfilment_status is
+    delivered / partially_delivered (set by delivery confirm and by pickup collect), or one of
+    its deliveries is. The manual Send Bill needs this (client points 1229, part 1)."""
+    from app.models import Delivery
+    if (order.fulfilment_status or "") in BILL_DELIVERED_STATES:
+        return True
+    return db.query(Delivery.id).filter(
+        Delivery.organization_id == order.organization_id,
+        Delivery.sales_order_id == order.id,
+        Delivery.status.in_(BILL_DELIVERED_STATES),
+    ).first() is not None
 
 
 def auto_bill_skip_reason(db: Session, order, delivery) -> str | None:  # noqa: ANN001
@@ -849,5 +864,5 @@ def require_available(db: Session, org_id: str) -> None:
 
 __all__ = [
     "BODY_VALUES", "bill_figures", "bill_number", "build_bill", "build_invoice", "build_receipt",
-    "auto_bill_skip_reason", "latest_invoice", "log_available", "queue_auto_bill", "queue_bill", "queue_invoice", "queue_receipt", "require_available", "send", "unavailable_reason",
+    "auto_bill_skip_reason", "latest_invoice", "log_available", "order_delivered", "queue_auto_bill", "queue_bill", "queue_invoice", "queue_receipt", "require_available", "send", "unavailable_reason",
 ]

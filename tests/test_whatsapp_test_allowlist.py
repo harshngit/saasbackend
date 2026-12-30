@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from app.core.config import settings  # noqa: E402
 from app.services import whatsapp_service  # noqa: E402
 from tests.test_delivery_payment_not_completed import (  # noqa: E402,F401  (wa: autouse fixture)
-    PHONE, _bill_calls, _bills, _delivered, _firm, _order, _partner, client, wa,
+    PHONE, _bill_calls, _bills, _delivered, _firm, _partner, client, wa,
 )
 
 FAKE_OTHER = "9000000001"
@@ -20,6 +20,12 @@ FAKE_OTHER = "9000000001"
 
 def _send_bill(f, order_id):  # noqa: ANN001, ANN202
     return client.post(f"/orders/{order_id}/whatsapp/bill", json={}, headers=f["h"])
+
+
+def _delivered_order(f):  # noqa: ANN001, ANN202
+    """A delivered order with a balance due: the only state a manual bill is sent in (1229, part 1)."""
+    order, _ = _delivered(f, _partner(f))
+    return order
 
 
 def test_allowlist_parsing_and_masking():
@@ -41,8 +47,8 @@ def test_allowlist_parsing_and_masking():
 
 def test_unlisted_number_is_skipped_and_never_sent(wa, caplog):
     f = _firm()
-    order = _order(f)
     with patch.object(settings, "whatsapp_test_allowlist", FAKE_OTHER), caplog.at_level(logging.INFO):
+        order = _delivered_order(f)
         r = _send_bill(f, order["id"])
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "skipped"
@@ -53,20 +59,22 @@ def test_unlisted_number_is_skipped_and_never_sent(wa, caplog):
 
 def test_listed_number_is_sent(wa):
     f = _firm()
-    order = _order(f)
+    order = _delivered_order(f)
+    before = len(_bill_calls(wa))                                 # the automatic bill on confirm
     with patch.object(settings, "whatsapp_test_allowlist", f"{FAKE_OTHER}, +91 {PHONE}"):
         r = _send_bill(f, order["id"])
     assert r.status_code == 200 and r.json()["status"] == "sent", r.text
-    assert len(_bill_calls(wa)) == 1
+    assert len(_bill_calls(wa)) == before + 1
 
 
 def test_empty_allowlist_changes_nothing(wa):
     f = _firm()
-    order = _order(f)
+    order = _delivered_order(f)
+    before = len(_bill_calls(wa))                                 # the automatic bill on confirm
     with patch.object(settings, "whatsapp_test_allowlist", "  "):
         r = _send_bill(f, order["id"])
     assert r.status_code == 200 and r.json()["status"] == "sent", r.text
-    assert len(_bill_calls(wa)) == 1
+    assert len(_bill_calls(wa)) == before + 1
 
 
 def test_automatic_bill_respects_the_allowlist(wa):
