@@ -171,3 +171,9 @@ App: the order and van-sales customer picker should use the partner's own `GET /
 5. **My Collections tab.** Show `recorded` as "Waiting for approval", `reconciled` as "Approved" and `voided` as "Voided".
 
 Web (Admin or Accountant): these collections appear in the existing collections approval list, like other field collections, and are approved the same way.
+
+## Collect Payment money on the bill and on Send Bill
+
+- **Approved** Collect Payment money is allocated to the customer's invoices, oldest first. It shows on the order's bill as "Paid so far", and the Balance Due is the total minus it.
+- **Waiting** Collect Payment money counts in the `COLLECTION_PENDING_APPROVAL` check for the part allocated to this order's invoices. This applies to both the manual Send Bill (409) and the automatic bill at delivery confirm (skipped, with a `skipped` bill row).
+- Money that goes to an older invoice of the customer never blocks a newer order's bill. Another customer's money never blocks either.

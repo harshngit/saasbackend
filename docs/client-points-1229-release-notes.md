@@ -642,6 +642,27 @@ The full API is in `docs/collect-payment-api.md`.
 
 Results: the new file had 7 passed. 22 role, permission and /auth/me files were run, including `test_collect_payment` (11), `test_screen_permissions_and_admin_access` (12), `test_invoice_screen_rows_migration` (6) and `test_staff_role_permissions` (13): no new failures. `test_bulk_delete` and `test_plan_entitlements_and_overrides` are on the known list. `test_admin_missing_apis::test_admin_attendance_create_correct_delete` (a timezone comparison on SQLite) fails the same way on `77bf9a1`, before this change.
 
+### Fix after Sushil's dev check: bill and Send Bill with Collect Payment money (order SO-10001-2026-0022)
+
+**Problem.** The order total was 3599. 100 was approved through Collect Payment and 3499 was waiting for approval, also through Collect Payment. The bill showed a balance of 3599 with no "Paid so far" line, and the manual Send Bill answered 200.
+
+**Cause:**
+- Collect Payment money is saved as a `delivery_collections` row with no `delivery_id` and no `sales_order_id`. When it is recorded, it is split over the customer's open invoices, oldest first (`deliveries.record_general_customer_collection`, `split_over`).
+- Approval (`reconcile_delivery_collection`) passes those stored allocations to `payment_service.record`. That creates a `CustomerPayment` with **no `order_id`**, allocated to the invoices, and it moves `invoice.amount_paid`.
+- The bill's paid figure (`whatsapp_service._paid`) only summed `CustomerPayment.order_id == order`, so the approved 100 was missed and the bill showed a balance of 3599.
+- The pending check already counted the 3499 allocated to this order's invoices. But 3499 is less than the wrong balance of 3599, so Send Bill was not refused.
+- The automatic bill did not look at pending money at all.
+
+**Now:**
+- **Paid so far** on the bill = everything allocated to the order's payable invoices (`invoice.amount_paid`, the figure Order Detail shows), plus payments linked to the order that sit on no invoice (an advance on an order not invoiced yet). **Balance Due** = total minus that. Pending money is never taken off.
+- **Pending money for this order** = this order's collections waiting for approval, plus the part of any waiting collection (Collect Payment or another general collection) allocated to this order's invoices. Approval pays exactly those stored allocations, so this is the money approval will put on this order. A rupee allocated to an older invoice counts only for that invoice's order, never for two orders.
+- **Manual Send Bill:** 409 `COLLECTION_PENDING_APPROVAL` (with `pending_amount` and `balance_due`) when pending money covers the balance. Nothing is sent or saved.
+- **Automatic bill** at delivery confirm: skipped in the same case. It records a `skipped` bill row (trigger `auto`, for that delivery) whose error starts with `COLLECTION_PENDING_APPROVAL`, and writes a log line.
+- **Part cover:** the bill is still sent, with the approved figures only.
+- **Unchanged:** NOT_DELIVERED, NOTHING_DUE, one automatic bill per delivery, no automatic bill when money was collected at that delivery (f138bfc), partner scoping, and receipts.
+
+**Tests:** `tests/test_bill_collect_payment_pending.py`: 9 passed (Sushil's case reproduced exactly; on the old code it gives balance 3599, no Paid so far line, Send Bill 200). Related bill, receipt, Send Bill, delivery, collection and Collect Payment files: 24 files, 215 passed, 0 failed.
+
 ### Tests, round 4 (SQLite, each file in its own empty temp folder, WhatsApp mocked)
 
 **New test files:**
