@@ -663,6 +663,25 @@ Results: the new file had 7 passed. 22 role, permission and /auth/me files were 
 
 **Tests:** `tests/test_bill_collect_payment_pending.py`: 9 passed (Sushil's case reproduced exactly; on the old code it gives balance 3599, no Paid so far line, Send Bill 200). Related bill, receipt, Send Bill, delivery, collection and Collect Payment files: 24 files, 215 passed, 0 failed.
 
+### Fix after Sushil's dev check: Collect Payment split with the customer's unused credit
+
+**Problem.** On dev the test customer's invoices still owed 1500, 2000 and 2000 on their own figures, but the order screen showed 0, 1500 and 2000, and Collect Payment allowed 3500. Collecting all 3500 put 1500 on the invoice the order screen shows as paid and 2000 on the next one. Nothing reached the newest order, so its bill was still sent after the customer had paid everything owed.
+
+**Cause:**
+- The order screen and the bill use the customer's **unused credit**: `credit_display_service.views` computes credit = (sum of the open invoices' own dues) - `Customer.outstanding_balance`, never below 0, and takes it off the open invoices oldest first. The credit is money on no invoice: an advance or on-account payment, an order payment beyond that order's invoices, or a credit note given on an invoice that was already paid.
+- The Collect Payment search and the amount check use `outstanding_balance` minus waiting collections (`collect_payment.search_customers`, `record_collection`), so they already net that credit.
+- The split used each invoice's own due, `total - amount_paid` (`payment_service.split_over`, called from `deliveries.record_general_customer_collection`), which ignores the credit.
+
+**Now:**
+- A collection with **no delivery and no order** (Collect Payment and the general customer collection) is split oldest first. Each invoice takes at most what the order screen shows it owes, less what the customer's other waiting collections have already put on it (`payment_service.split_customer_collection`). An invoice shown as paid gets nothing. If the split ever comes to more than the amount, the request is refused with 422 `SPLIT_MISMATCH`.
+- Money beyond every invoice's due (for example an opening balance with no invoice) stays unallocated, as before.
+- The bill's Balance Due (and so the `COLLECTION_PENDING_APPROVAL` check) is the lower of (total minus approved money) and what the order screen shows as owed (`credit_display_service.shown_order_due`).
+- **Unchanged:** customers with no credit, no credit notes and no other waiting collection get exactly the old split. Delivery- and order-linked collections, explicit allocations, approval (it still pays the stored allocation rows), receipts, `CustomerPayment`, approved collections and past data are not touched. No migration.
+
+**Tests:** `tests/test_collect_payment_credit_split.py`: 8 passed (the dev shape: 1500 / 2000 / 2000 owed, order screen 0 / 1500 / 2000, credit 2000, collectable 3500).
+
+Related Collect Payment, collection, bill, delivery, payment and customer-balance files: 54 files, 328 passed, 0 failed in the files that ran. Seven files cannot run on SQLite and fail the same way on `68071e0`: `test_general_customer_collections` and `test_customer_payment_collector` (no tables), `test_delivery_day_end` (no Enterprise plan), `test_delivery_surplus_redistribution` (500 during setup), and `test_division2/3/4` (no tests collected).
+
 ### Tests, round 4 (SQLite, each file in its own empty temp folder, WhatsApp mocked)
 
 **New test files:**

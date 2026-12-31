@@ -102,7 +102,8 @@ Response `201`: the collection, in the same shape as the existing collection end
 Rules:
 - `amount` must be more than 0 and not more than the customer's `pending_amount`. The amount is checked again while the customer's record is locked, so two collections recorded at the same moment cannot add up to more than is pending.
 - The collection is saved as `recorded`, which means waiting for approval. The customer's balance does not change yet.
-- The amount is split over **this customer's** oldest open invoices. No other customer's data is touched.
+- The amount is split over **this customer's** open invoices, oldest first (invoice date, then created). Each invoice takes at most what it **really** owes, the figure the order screen shows: its own due, less the customer's unused credit (advance, unallocated payment, credit note), which is taken off the oldest invoices first, and less what the customer's other collections still waiting for approval have already put on it. An invoice the order screen shows as paid gets nothing. Money beyond all invoice dues (for example an opening balance) stays unallocated. No other customer's data is touched.
+- The split is stored on the collection (`allocations`), and approval pays exactly those rows.
 - When an Admin or Accountant approves it (`POST /deliveries/collections/{id}/reconcile`), it becomes `reconciled`. The payment is recorded and the receipt goes out, as today.
 - A voided collection becomes `voided`.
 - A day whose Day-End is already submitted takes no new collections, as today.
@@ -116,6 +117,7 @@ Errors:
 | 404 | — | The customer is not in your firm, or is inactive |
 | 403 | — | No `collect_payment` Create permission |
 | 409 | `DAY_END_CLOSED` | Your Day-End for that day is already submitted |
+| 422 | `SPLIT_MISMATCH` | The split over the invoices would add up to more than the amount (a guard; it should never happen) |
 
 ## 3. My collections
 
@@ -174,6 +176,6 @@ Web (Admin or Accountant): these collections appear in the existing collections 
 
 ## Collect Payment money on the bill and on Send Bill
 
-- **Approved** Collect Payment money is allocated to the customer's invoices, oldest first. It shows on the order's bill as "Paid so far", and the Balance Due is the total minus it.
+- **Approved** Collect Payment money is allocated to the customer's invoices, oldest first. It shows on the order's bill as "Paid so far", and the Balance Due is the total minus it. The Balance Due is never more than the order screen shows as owed, after the customer's unused credit.
 - **Waiting** Collect Payment money counts in the `COLLECTION_PENDING_APPROVAL` check for the part allocated to this order's invoices. This applies to both the manual Send Bill (409) and the automatic bill at delivery confirm (skipped, with a `skipped` bill row).
 - Money that goes to an older invoice of the customer never blocks a newer order's bill. Another customer's money never blocks either.
