@@ -17,6 +17,7 @@ Base URL: the usual API. Every call needs `Authorization: Bearer <access token>`
 How the `collect_payment` permission is given:
 - **New firms:** the default Delivery Partner role has View and Create.
 - **Existing firms:** migration `e5f6a7b8c9d1` gives every Delivery Partner role a `collect_payment` row, copied from its own Deliveries row (View from View, Create from Create).
+  - Migration `f6a7b8c9d0e2` repeats this more robustly. It matches the role by workspace "delivery" or the name "Delivery Partner" (case, spaces, `_` and `-` ignored), and fills a missing, empty or partial row. It never removes a right. If a partner has no Collect Payment in `/auth/me` after a deploy, look at the role on the Roles screen.
 - **Other roles:** they get nothing. An Admin can grant it on the Roles screen (module "Collect Payment").
 - **Admins, owners and Admin Access roles** may always call these endpoints.
 

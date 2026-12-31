@@ -602,7 +602,45 @@ An own-scope Delivery Partner can no longer plan a delivery for an order outside
 
 The full API is in `docs/collect-payment-api.md`.
 
-**Production order:** deploy, then `alembic upgrade head` (… → `d4e5f6a7b8c0` → `e5f6a7b8c9d1`).
+**Production order:** deploy, then `alembic upgrade head` (… → `d4e5f6a7b8c0` → `e5f6a7b8c9d1` → `f6a7b8c9d0e2`).
+
+### Fix after Sushil's dev check: Delivery Partner had no Collect Payment (migration `f6a7b8c9d0e2`)
+
+**Problem.** On dev, the Delivery Partner role used for testing had no `collect_payment` permission.
+
+**Where the grant can fail in the code.** Permissions live in one place, the JSON column `roles.permissions` (one object per module, stored sparsely: a module with no row means no access). There is no per-user override, no plan filtering and no cache: `/auth/me` reads the role row on every call (`role_service.effective_permissions`). Because of that, a missing right can only come from one of these:
+- dev never ran `e5f6a7b8c9d1`. The container runs `alembic upgrade head` only when it starts (`Dockerfile` CMD), so the row appears only after a dev deploy of `26394ce` or later;
+- `e5f6a7b8c9d1` skipped the role:
+  - the role is not named exactly "delivery partner" and its workspace is not "delivery";
+  - it has no `deliveries` row (or only the legacy `delivery` key);
+  - its Deliveries row grants neither view nor create;
+  - it already had a `collect_payment` row, even an empty one;
+- the role was saved on the Roles screen afterwards. `PATCH /roles/{id}` replaces the whole matrix, so a client that does not send `collect_payment` drops it;
+- the role was created after the migration, through `POST /roles`, without the row.
+
+**What `f6a7b8c9d0e2` does** (on top of `e5f6a7b8c9d1`, data only):
+- A Delivery Partner role is workspace "delivery", or the name "Delivery Partner" ignoring case, spaces, `_` and `-`. No other role is touched.
+- `collect_payment.view` and `.create` are set True when the role's own Deliveries row (`deliveries` or the alias `delivery`) has view or create. A missing row is created and an empty or partial row is filled.
+- Nothing is ever set False, and approve, edit and the other actions are never given.
+- A role without Deliveries view or create gets nothing.
+- It can run twice: the second run changes nothing. Downgrade does nothing, because it never removes a right.
+
+**Code changes so it stays fixed:**
+- `collect_payment` is now an explicit module (`permissions.EXPLICIT_MODULES`). When an Admin switches Collect Payment off, the all-false row is stored, so "switched off" can be told apart from "never set".
+- The default-role sync (`role_service.seed_default_roles`, which `app/seed.py` runs for every firm) gives an existing firm's default Delivery Partner role the row, copied from its Deliveries row, but only when the role has no row at all. It never switches an Admin's choice back on.
+- New firms: unchanged, the default Delivery Partner role already has view and create.
+
+**Dev:** deploy, so the container runs `alembic upgrade head` (… → `e5f6a7b8c9d1` → `f6a7b8c9d0e2`). Check it with `DEV_PERMISSION_CHECK.sql` and `dev_me_check.py`.
+
+**Live:** `alembic upgrade head` runs both revisions in one go, with the same result. Run `LIVE_PERMISSION_CHECK.sql` (counts only) before the release.
+
+**Tests:** `tests/test_collect_payment_permission_repair.py` covers:
+- the role states (no row, empty row, partial row, already has it, no Deliveries rights, other roles, name and alias variants), after `e5f6a7b8c9d1` and run twice;
+- the real alembic steps on SQLite: upgrade, a second upgrade, downgrade, and upgrade again;
+- `/auth/me` for a partner in the dev state;
+- the default-role sync.
+
+Results: the new file had 7 passed. 22 role, permission and /auth/me files were run, including `test_collect_payment` (11), `test_screen_permissions_and_admin_access` (12), `test_invoice_screen_rows_migration` (6) and `test_staff_role_permissions` (13): no new failures. `test_bulk_delete` and `test_plan_entitlements_and_overrides` are on the known list. `test_admin_missing_apis::test_admin_attendance_create_correct_delete` (a timezone comparison on SQLite) fails the same way on `77bf9a1`, before this change.
 
 ### Tests, round 4 (SQLite, each file in its own empty temp folder, WhatsApp mocked)
 
