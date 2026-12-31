@@ -880,12 +880,6 @@ def create_order(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="customer_id is not a customer in your firm",
         )
-    # A Delivery Partner whose role sees only its own records orders for those customers
-    # only (Collect Payment lets him collect from others, never order for them; 1229 item 6).
-    if partner_scope.applies(db, user) and not partner_scope.sees_customer(db, user, customer):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={
-            "code": "CUSTOMER_NOT_IN_YOUR_LIST",
-            "message": "You can create orders only for customers in your own list."})
 
     # Resolve fulfilment_method (takeaway -> pickup, home_delivery -> delivery)
     fulfilment_method = payload.fulfilment_method
