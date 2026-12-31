@@ -118,6 +118,9 @@ def send_bill(order_id: str, payload: WhatsAppBillSend | None = None, user: User
     409 {"code": "NOT_DELIVERED"} the order is not delivered or partially delivered yet
                                   (or the given delivery is not)
     409 {"code": "NOTHING_DUE"}   the order has no balance due
+    409 {"code": "COLLECTION_PENDING_APPROVAL", "pending_amount", "balance_due"}
+                                  collections waiting for approval already cover the balance
+                                  (a part cover still sends: the bill shows the approved figures)
     422 {"code": "NO_PHONE"}      the customer has no valid Indian mobile number
     503 / 403                     WhatsApp not set up / not on the plan (as Send Invoice)"""
     org_id = _org_id(user)
@@ -134,9 +137,18 @@ def send_bill(order_id: str, payload: WhatsAppBillSend | None = None, user: User
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
             "code": "NOT_DELIVERED",
             "message": "The bill can be sent only after the order is delivered or partially delivered."})
-    if whatsapp_service.bill_figures(db, order)[1] <= 0.009:
+    balance = whatsapp_service.bill_figures(db, order)[1]
+    if balance <= 0.009:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
                             detail={"code": "NOTHING_DUE", "message": "This order has no balance due."})
+    pending = whatsapp_service.pending_collections(db, order)
+    if pending > 0.009 and pending + 0.009 >= balance:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+            "code": "COLLECTION_PENDING_APPROVAL",
+            "message": ("Money collected for this order is waiting for approval and covers the balance. "
+                        "Approve or void the collection first."),
+            "pending_amount": pending,
+            "balance_due": balance})
     if whatsapp_service._customer_phone(order.customer) is None:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                             detail={"code": "NO_PHONE", "message": whatsapp_service.NO_PHONE})

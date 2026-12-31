@@ -216,6 +216,34 @@ def order_delivered(db: Session, order) -> bool:  # noqa: ANN001
     ).first() is not None
 
 
+def pending_collections(db: Session, order) -> float:  # noqa: ANN001
+    """Money collected for this order that is still waiting for approval: delivery_collections
+    rows with reconciliation_status "recorded" (approval makes them "reconciled" and records
+    the CustomerPayment; a void makes them "voided"). Counted the way Order Detail counts its
+    unreconciled collections: a collection on the order without allocations by its amount,
+    one allocated to the order's invoices by those allocations."""
+    from app.models import DeliveryCollection, DeliveryCollectionAllocation, Invoice
+    amounts: dict[str, float] = {}
+    direct = db.query(DeliveryCollection).filter(
+        DeliveryCollection.organization_id == order.organization_id,
+        DeliveryCollection.sales_order_id == order.id,
+        DeliveryCollection.reconciliation_status == "recorded",
+    ).all()
+    for c in direct:
+        if not c.allocations:
+            amounts[c.id] = float(c.amount or 0.0)
+    allocated = (db.query(DeliveryCollectionAllocation.delivery_collection_id, DeliveryCollectionAllocation.amount)
+                 .join(DeliveryCollection, DeliveryCollectionAllocation.delivery_collection_id == DeliveryCollection.id)
+                 .join(Invoice, DeliveryCollectionAllocation.invoice_id == Invoice.id)
+                 .filter(DeliveryCollection.organization_id == order.organization_id,
+                         Invoice.order_id == order.id,
+                         DeliveryCollection.reconciliation_status == "recorded")
+                 .all())
+    for coll_id, amount in allocated:
+        amounts[coll_id] = amounts.get(coll_id, 0.0) + float(amount or 0.0)
+    return round(sum(amounts.values()), 2)
+
+
 def auto_bill_skip_reason(db: Session, order, delivery) -> str | None:  # noqa: ANN001
     """None when the automatic bill applies to this delivery, else why not."""
     from app.models import DeliveryCollection
@@ -898,5 +926,5 @@ def require_available(db: Session, org_id: str) -> None:
 
 __all__ = [
     "BODY_VALUES", "bill_figures", "bill_number", "build_bill", "build_invoice", "build_receipt",
-    "auto_bill_skip_reason", "latest_invoice", "log_available", "order_delivered", "queue_auto_bill", "queue_bill", "queue_invoice", "queue_receipt", "require_available", "send", "unavailable_reason",
+    "auto_bill_skip_reason", "latest_invoice", "log_available", "order_delivered", "pending_collections", "queue_auto_bill", "queue_bill", "queue_invoice", "queue_receipt", "require_available", "send", "unavailable_reason",
 ]
