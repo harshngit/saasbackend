@@ -221,7 +221,14 @@ def pending_collections(db: Session, order) -> float:  # noqa: ANN001
     rows with reconciliation_status "recorded" (approval makes them "reconciled" and records
     the CustomerPayment; a void makes them "voided"). Counted the way Order Detail counts its
     unreconciled collections: a collection on the order without allocations by its amount,
-    one allocated to the order's invoices by those allocations."""
+    one allocated to the order's invoices by those allocations.
+
+    That second part is what covers Collect Payment (and any general customer collection): it
+    has no order and no delivery, and is split over the customer's open invoices, oldest first,
+    when it is recorded (deliveries.record_general_customer_collection, split_over). Approval
+    pays exactly those stored allocations (reconcile_delivery_collection passes them to
+    payment_service.record), so the part allocated to THIS order's invoices is exactly what
+    approval will put on this order: each pending rupee counts against one invoice, one order."""
     from app.models import DeliveryCollection, DeliveryCollectionAllocation, Invoice
     amounts: dict[str, float] = {}
     direct = db.query(DeliveryCollection).filter(
@@ -244,6 +251,11 @@ def pending_collections(db: Session, order) -> float:  # noqa: ANN001
     return round(sum(amounts.values()), 2)
 
 
+# The automatic bill's skip reason (and the start of its "skipped" row's error) when money
+# waiting for approval covers the balance -- the code the manual Send Bill answers with.
+PENDING_APPROVAL_SKIP = "COLLECTION_PENDING_APPROVAL"
+
+
 def auto_bill_skip_reason(db: Session, order, delivery) -> str | None:  # noqa: ANN001
     """None when the automatic bill applies to this delivery, else why not."""
     from app.models import DeliveryCollection
@@ -260,6 +272,11 @@ def auto_bill_skip_reason(db: Session, order, delivery) -> str | None:  # noqa: 
     # the bill shows the balance still due.
     if bill_figures(db, order)[1] <= 0.009:
         return "nothing due"
+    # Money waiting for approval (this order's collections, and the part of the customer's
+    # Collect Payment / general collections allocated to this order's invoices) covers the
+    # balance: no bill, as the manual Send Bill answers 409 (recorded as a skipped row).
+    if pending_covers_balance(db, order)[0]:
+        return PENDING_APPROVAL_SKIP
     return None
 
 
@@ -279,7 +296,16 @@ def _auto_bill_locked(db: Session, org_id: str, order_id: str, delivery_id: str)
     delivery = db.get(Delivery, delivery_id)
     if order is None or order.organization_id != org_id:
         return
-    if auto_bill_skip_reason(db, order, delivery) is not None:
+    skip = auto_bill_skip_reason(db, order, delivery)
+    if skip == PENDING_APPROVAL_SKIP:
+        _, pending, balance = pending_covers_balance(db, order)
+        logger.info("Automatic bill for order %s skipped: %.2f waiting for approval covers the balance %.2f",
+                    order.id, pending, balance)
+        _note_bill_skipped(db, org_id, order_id, delivery_id,
+                           f"{PENDING_APPROVAL_SKIP}: {pending:.2f} waiting for approval covers the balance "
+                           f"{balance:.2f}", None)
+        return
+    if skip is not None:
         return
     reason = unavailable_reason(db, org_id)
     if reason:
@@ -859,10 +885,43 @@ def _safe_name(name: str) -> str:
     return document_filename(name)
 
 
+def bill_paid(db: Session, order) -> float:  # noqa: ANN001
+    """Approved money on this order, as the bill shows it ("Paid so far"):
+    - everything allocated to the order's payable invoices (invoice.amount_paid, which every
+      approved payment moves, whatever its kind: a payment linked to the order, a delivery
+      collection, or a Collect Payment collection, which is a customer payment with no order_id
+      that approval allocates to the customer's invoices, oldest first), plus
+    - payments linked to the order that sit on no invoice (an advance on an order not yet
+      invoiced: order_id set, no invoice_id, no allocation row).
+    The same paid figure Order Detail shows (order_totals over the invoices), plus advances."""
+    from app.models import CustomerPayment, CustomerPaymentAllocation
+    from app.services import payment_service
+    invoices = payment_service.order_invoices(db, order.organization_id, order.id)
+    on_invoices = sum(float(i.amount_paid or 0.0) for i in invoices)
+    allocated = db.query(CustomerPaymentAllocation.id).filter(
+        CustomerPaymentAllocation.customer_payment_id == CustomerPayment.id).exists()
+    advances = db.query(func.coalesce(func.sum(CustomerPayment.amount), 0.0)).filter(
+        CustomerPayment.organization_id == order.organization_id,
+        CustomerPayment.order_id == order.id,
+        CustomerPayment.invoice_id.is_(None),
+        ~allocated,
+    ).scalar() or 0.0
+    return round(on_invoices + float(advances), 2)
+
+
 def bill_figures(db: Session, order) -> tuple[float, float]:  # noqa: ANN001
-    """(order total, balance due) as the bill shows them."""
+    """(order total, balance due) as the bill shows them: the total less the approved money
+    (bill_paid). Money waiting for approval is never taken off."""
     total = round(float(order.total or 0), 2)
-    return total, round(max(total - _paid(db, order), 0.0), 2)
+    return total, round(max(total - bill_paid(db, order), 0.0), 2)
+
+
+def pending_covers_balance(db: Session, order) -> tuple[bool, float, float]:  # noqa: ANN001
+    """(pending covers the balance, pending amount, balance due) -- the COLLECTION_PENDING_APPROVAL
+    check shared by the manual Send Bill and the automatic bill."""
+    balance = bill_figures(db, order)[1]
+    pending = pending_collections(db, order)
+    return (balance > 0.009 and pending > 0.009 and pending + 0.009 >= balance), pending, balance
 
 
 def _bill_rows(total: float, balance: float) -> list[tuple[str, str, bool]]:
@@ -926,5 +985,5 @@ def require_available(db: Session, org_id: str) -> None:
 
 __all__ = [
     "BODY_VALUES", "bill_figures", "bill_number", "build_bill", "build_invoice", "build_receipt",
-    "auto_bill_skip_reason", "latest_invoice", "log_available", "order_delivered", "pending_collections", "queue_auto_bill", "queue_bill", "queue_invoice", "queue_receipt", "require_available", "send", "unavailable_reason",
+    "auto_bill_skip_reason", "bill_paid", "latest_invoice", "log_available", "order_delivered", "pending_collections", "pending_covers_balance", "queue_auto_bill", "queue_bill", "queue_invoice", "queue_receipt", "require_available", "send", "unavailable_reason",
 ]

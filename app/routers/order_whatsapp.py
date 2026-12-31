@@ -141,11 +141,12 @@ def send_bill(order_id: str, payload: WhatsAppBillSend | None = None, user: User
     if balance <= 0.009:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
                             detail={"code": "NOTHING_DUE", "message": "This order has no balance due."})
-    pending = whatsapp_service.pending_collections(db, order)
-    if pending > 0.009 and pending + 0.009 >= balance:
+    covered, pending, balance = whatsapp_service.pending_covers_balance(db, order)
+    if covered:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
             "code": "COLLECTION_PENDING_APPROVAL",
-            "message": ("Money collected for this order is waiting for approval and covers the balance. "
+            "message": ("Money collected for this order (or a Collect Payment collection of the customer "
+                        "that goes to this order) is waiting for approval and covers the balance. "
                         "Approve or void the collection first."),
             "pending_amount": pending,
             "balance_due": balance})
