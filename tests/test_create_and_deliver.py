@@ -69,9 +69,13 @@ def _product(f: dict, stock: int = 50) -> str:
     return r.json()["id"]
 
 
-def _customer(f: dict) -> str:
-    r = client.post("/customers", json={"name": f"Rahul {uuid.uuid4().hex[:4]}", "phone": "9876543210"},
-                    headers=f["ah"])
+def _customer(f: dict, own: bool = True) -> str:
+    """A customer in the partner's own list (assigned to him), as van sales need: a Delivery
+    Partner orders only for his own customers (Sushil, 1229 item 6). own=False: one outside."""
+    body = {"name": f"Rahul {uuid.uuid4().hex[:4]}", "phone": "9876543210"}
+    if own:
+        body["assigned_sales_officer_id"] = f["partner_id"]
+    r = client.post("/customers", json=body, headers=f["ah"])
     assert r.status_code == 201, r.text
     return r.json()["id"]
 
@@ -325,3 +329,38 @@ def test_whatsapp_receipt_as_usual_and_no_automatic_invoice(f, monkeypatch):
     with SessionLocal() as db:
         msgs = db.query(WhatsAppMessage).filter(WhatsAppMessage.organization_id == f["org_id"]).all()
     assert [(m.kind, m.status, m.order_id) for m in msgs] == [("receipt", "sent", r.json()["order_id"])]
+
+
+# ------------------------------------------------- own customers only (Sushil, 1229 item 6)
+
+def _set_admin_access(user_id: str, on: bool) -> None:
+    from app.models import Role
+    with SessionLocal() as db:
+        role = db.get(Role, db.get(User, user_id).role_id)
+        role.admin_access = on
+        db.commit()
+
+
+def test_partner_cannot_van_sell_to_a_customer_outside_his_list_and_nothing_is_saved(f):
+    product, outside = _product(f), _customer(f, own=False)
+    before = _counts(f["org_id"])
+    r = client.post(URL, json=_body(f, product, outside), headers={**f["ph"], **_key()})
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"]["code"] == "CUSTOMER_NOT_IN_YOUR_LIST"
+    assert _counts(f["org_id"]) == before
+
+
+def test_van_sales_for_his_own_customer_work(f):
+    product, own = _product(f), _customer(f)
+    r = client.post(URL, json=_body(f, product, own), headers={**f["ph"], **_key()})
+    assert r.status_code == 201, r.text
+
+
+def test_partner_with_admin_access_may_van_sell_to_any_customer(f):
+    product, outside = _product(f), _customer(f, own=False)
+    _set_admin_access(f["partner_id"], True)
+    try:
+        r = client.post(URL, json=_body(f, product, outside), headers={**f["ph"], **_key()})
+        assert r.status_code == 201, r.text
+    finally:
+        _set_admin_access(f["partner_id"], False)

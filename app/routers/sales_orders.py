@@ -880,6 +880,9 @@ def create_order(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="customer_id is not a customer in your firm",
         )
+    # A Delivery Partner orders only for customers in his own list (checked here first so
+    # nothing else runs; order_service.place_order checks it again for every route).
+    order_service.check_customer_in_partner_list(db, user, customer)
 
     # Resolve fulfilment_method (takeaway -> pickup, home_delivery -> delivery)
     fulfilment_method = payload.fulfilment_method

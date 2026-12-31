@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from app.core import permissions  # noqa: E402
 from app.core.database import SessionLocal  # noqa: E402
-from app.models import ActivityLog, DeliveryCollection, Role, User  # noqa: E402
+from app.models import ActivityLog, DeliveryCollection, Role, SalesOrder, User  # noqa: E402
 from tests.test_delivery_payment_not_completed import (  # noqa: E402,F401  (wa: autouse fixture)
     PHONE, _delivered, _firm, _order, _partner, client, wa,
 )
@@ -124,17 +124,61 @@ def test_own_customer_list_is_unchanged(wa):
     assert client.get(f"/customers/{cid}", headers=p["h"]).status_code in (403, 404)
 
 
-def test_no_deliveries_for_orders_outside_his_list(wa):
-    """He may not plan a delivery for an order outside his own list. (Order create is NOT
-    limited: partners create orders, incl. create-and-deliver, for any firm customer today,
-    and existing tests rely on it -- left for Sushil to decide.)"""
+def test_no_orders_or_deliveries_for_customers_outside_his_list(wa):
     f = _firm()
     p = _partner(f)
+    cid, _, _ = _owing(f)
+    prod = client.post("/products", json={"name": f"Oil {uuid.uuid4().hex[:4]}", "pricing": {"selling_price": 100},
+                                          "opening_stock": 50}, headers=f["h"]).json()["id"]
+    body = {"customer_id": cid, "fulfilment_method": "delivery", "delivery_address": "x",
+            "items": [{"product_id": prod, "quantity": 1, "unit_price": 100.0}]}
+    with SessionLocal() as db:
+        orders_before = db.query(SalesOrder).filter(SalesOrder.organization_id == f["org_id"]).count()
+    r = client.post("/orders", json=body, headers=p["h"])
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "CUSTOMER_NOT_IN_YOUR_LIST", r.text
+    r = client.post("/orders/create-and-deliver", json=body, headers=p["h"])
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "CUSTOMER_NOT_IN_YOUR_LIST", r.text
+    with SessionLocal() as db:                                        # nothing saved on refusal
+        assert db.query(SalesOrder).filter(SalesOrder.organization_id == f["org_id"]).count() == orders_before
     order = _order(f)                                                 # an Admin's order, not his
     r = client.post("/deliveries", json={"order_id": order["id"], "delivery_partner_id": p["id"]}, headers=p["h"])
     assert r.status_code == 403 and r.json()["detail"]["code"] == "ORDER_NOT_IN_YOUR_LIST", r.text
-    ok = client.post("/deliveries", json={"order_id": order["id"], "delivery_partner_id": p["id"]}, headers=f["h"])
-    assert ok.status_code == 201, ok.text                             # the Admin still may
+    # The Admin may order for any customer.
+    assert client.post("/orders", json=body, headers=f["h"]).status_code == 201
+    # A customer assigned to him is in his list, and he may order for it.
+    assigned = client.post("/customers", json={"name": f"Mine {uuid.uuid4().hex[:4]}",
+                                               "assigned_sales_officer_id": p["id"]}, headers=f["h"]).json()["id"]
+    r = client.post("/orders", json={**body, "customer_id": assigned}, headers=p["h"])
+    assert r.status_code == 201, r.text
+    # A customer he creates himself is his own too (it is assigned to its creator).
+    with SessionLocal() as db:
+        role = db.get(Role, db.get(User, p["id"]).role_id)
+        perms = dict(role.permissions or {})
+        perms["customers"] = {**perms.get("customers", {}), "view": True, "create": True}
+        role.permissions = perms
+        db.commit()
+    own = client.post("/customers", json={"name": f"Own {uuid.uuid4().hex[:4]}"}, headers=p["h"])
+    assert own.status_code == 201, own.text
+    r = client.post("/orders", json={**body, "customer_id": own.json()["id"]}, headers=p["h"])
+    assert r.status_code == 201, r.text
+
+
+def test_quotation_conversion_and_import_share_the_rule(wa):
+    """Quotation conversion and Excel import create orders through order_service.place_order,
+    which checks the same rule for the user who places them."""
+    import pytest
+    from fastapi import HTTPException
+    from app.models import Customer
+    from app.services import order_service
+    f = _firm()
+    p = _partner(f)
+    cid, _, _ = _owing(f)
+    with SessionLocal() as db:
+        partner = db.get(User, p["id"])
+        with pytest.raises(HTTPException) as err:
+            order_service.place_order(db, partner, db.get(Customer, cid), [])
+        assert err.value.status_code == 403 and err.value.detail["code"] == "CUSTOMER_NOT_IN_YOUR_LIST"
+        db.rollback()
 
 
 def test_permission_denied_without_the_permission(wa):

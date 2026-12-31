@@ -167,6 +167,20 @@ def _preload_products(db: Session, product_ids) -> list:  # noqa: ANN001
             kept[product.id] = product
     return [kept[pid] for pid in ids if pid in kept]
 
+def check_customer_in_partner_list(db: Session, user: User, customer: Customer) -> None:
+    """Sushil (1229, item 6): a Delivery Partner whose role sees only its own records may
+    create orders only for the customers in his own list -- the same rule his customer list
+    uses (app.core.partner_scope.customer_condition: assigned to him, which includes the
+    ones he created, or on a delivery / order of his). Collect Payment customers can be
+    collected from, never ordered for. Admins, Accountants, other roles and partners with
+    Admin Access are not limited. 403 CUSTOMER_NOT_IN_YOUR_LIST."""
+    from app.core import partner_scope
+    if partner_scope.applies(db, user) and not partner_scope.sees_customer(db, user, customer):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={
+            "code": "CUSTOMER_NOT_IN_YOUR_LIST",
+            "message": "You can create orders only for customers in your own list."})
+
+
 def place_order(
     db: Session,
     user: User,
@@ -205,6 +219,9 @@ def place_order(
     """
     org_id = customer.organization_id
     org = getattr(user, "organization", None) or db.get(Organization, org_id)
+
+    # Every order route (POST /orders, create-and-deliver, quotation conversion, import).
+    check_customer_in_partner_list(db, user, customer)
 
     entitlement_service.check_entitlement(db, org, "sales.orders")
 

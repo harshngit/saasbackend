@@ -132,11 +132,11 @@ This lists the caller's own collections made through Collect Payment, newest fir
 
 ## What the partner still cannot do
 
-- He cannot approve or void a collection.
-- He cannot plan a delivery for an order outside his own list. `POST /deliveries` returns 403 with code `ORDER_NOT_IN_YOUR_LIST`.
-- Partners with Admin Access, and Admins, are not limited by this.
+He cannot create an order, a create-and-deliver order or a delivery for a customer outside his own list:
+- `POST /orders` and `POST /orders/create-and-deliver` return 403 with code `CUSTOMER_NOT_IN_YOUR_LIST`.
+- `POST /deliveries` for an order outside his list returns 403 with code `ORDER_NOT_IN_YOUR_LIST`.
 
-Not limited yet: a partner can still create an order, including with create-and-deliver, for any customer of the firm. The van-sales flows rely on this, and it is left for Sushil to decide.
+Partners with Admin Access, and Admins, are not limited by this.
 
 ## Suggested screens and flow (app)
 

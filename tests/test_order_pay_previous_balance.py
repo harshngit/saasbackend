@@ -50,6 +50,7 @@ def f() -> dict:
     r = client.post("/users", json={"name": "Driver", "email": email, "password": "Password@123",
                                     "role": "delivery_partner"}, headers=ah)
     assert r.status_code == 201, r.text
+    partner_id = r.json()["id"]
     login = client.post("/auth/login", json={"email": email, "password": "Password@123"})
     ph = {"Authorization": f"Bearer {login.json()['tokens']['access_token']}"}
     veh = client.post("/vehicles", json={"vehicle_number": f"MH12-{uuid.uuid4().hex[:4].upper()}",
@@ -58,8 +59,9 @@ def f() -> dict:
     prod = client.post("/products", json={"name": f"Rice {uuid.uuid4().hex[:4]}", "pricing": {"selling_price": 100},
                                           "opening_stock": 500}, headers=ah)
     assert prod.status_code == 201, prod.text
-    cust = client.post("/customers", json={"name": f"Rahul {uuid.uuid4().hex[:4]}", "phone": "9876543210"},
-                       headers=ah)
+    # In the partner's own list: partners order only for their own customers (1229 item 6).
+    cust = client.post("/customers", json={"name": f"Rahul {uuid.uuid4().hex[:4]}", "phone": "9876543210",
+                                           "assigned_sales_officer_id": partner_id}, headers=ah)
     assert cust.status_code == 201, cust.text
     return {"org_id": org_id, "ah": ah, "ph": ph, "vehicle_id": veh.json()["id"],
             "product_id": prod.json()["id"], "customer_id": cust.json()["id"]}
