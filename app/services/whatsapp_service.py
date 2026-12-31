@@ -911,9 +911,13 @@ def bill_paid(db: Session, order) -> float:  # noqa: ANN001
 
 def bill_figures(db: Session, order) -> tuple[float, float]:  # noqa: ANN001
     """(order total, balance due) as the bill shows them: the total less the approved money
-    (bill_paid). Money waiting for approval is never taken off."""
+    (bill_paid), and never more than the order screen shows as owed (the customer's unattached
+    credit / credit notes taken off oldest first, credit_display_service.shown_order_due).
+    Money waiting for approval is never taken off."""
+    from app.services import credit_display_service
     total = round(float(order.total or 0), 2)
-    return total, round(max(total - bill_paid(db, order), 0.0), 2)
+    balance = round(max(total - bill_paid(db, order), 0.0), 2)
+    return total, round(min(balance, credit_display_service.shown_order_due(db, order)), 2)
 
 
 def pending_covers_balance(db: Session, order) -> tuple[bool, float, float]:  # noqa: ANN001

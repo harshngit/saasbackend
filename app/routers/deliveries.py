@@ -2224,7 +2224,23 @@ def record_general_customer_collection(
             .order_by(Invoice.invoice_date.asc(), Invoice.created_at.asc(), Invoice.id.asc())
             .all()
         )
-        allocations_to_create.extend(payment_service.split_over(open_invoices, payload.amount))
+        if delivery is None:
+            # No delivery, no order (Collect Payment): each invoice takes at most what it
+            # really owes -- the order screen's figure, after the customer's unattached credit
+            # -- less money other waiting collections already put on it. Before, the raw
+            # invoice due was used, so with credit the money landed on invoices the order
+            # screen shows as paid and never reached the newest order.
+            split = payment_service.split_customer_collection(db, org_id, customer.id, open_invoices, payload.amount)
+            placed = round(sum(a for _, a in split), 2)
+            free_left = any(round(a, 2) <= 0 for _, a in split)
+            if placed > round(payload.amount, 2) + 0.009 or free_left:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail={
+                    "code": "SPLIT_MISMATCH",
+                    "message": f"The split ({placed:.2f}) does not match the amount ({payload.amount:.2f}).",
+                })
+            allocations_to_create.extend(split)
+        else:
+            allocations_to_create.extend(payment_service.split_over(open_invoices, payload.amount))
 
     mode = payload.payment_mode or payload.payment_method or "cash"
 

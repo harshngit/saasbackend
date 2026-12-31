@@ -162,3 +162,23 @@ def order_due(db: Session, order: SalesOrder | None, raw_due: float,
         if cache is not None and v is not None:
             cache[order.customer_id] = v
     return v.order_due(order.id, raw_due) if v is not None else round(max(raw_due, 0.0), 2)
+
+
+def shown_order_due(db: Session, order: SalesOrder) -> float:
+    """What the order screen shows the order still owes (GET /orders/{id} remaining_balance,
+    app/routers/sales_orders.py): its payable invoices' due, or its total without invoices,
+    lowered by the customer's credit notes and unattached credit (oldest first). Read only."""
+    from app.services import payment_service
+
+    invs = [i for i in (order.invoices or [])
+            if i.organization_id == order.organization_id and payment_service.is_payable(i)]
+    total = round(float(order.total or 0.0), 2)
+    remaining = payment_service.order_totals(invs)[1] if invs else total
+    v = view(db, order.organization_id, order.customer_id) if order.customer_id else None
+    if v is not None:
+        if invs:
+            shown = round(sum(v.invoice_due.get(i.id, max(payment_service.outstanding(i), 0.0)) for i in invs), 2)
+        else:
+            shown = v.order_due(order.id, total)
+        remaining = min(remaining, shown)
+    return round(max(remaining, 0.0), 2)
