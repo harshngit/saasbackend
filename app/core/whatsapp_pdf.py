@@ -152,6 +152,29 @@ def _tick(pdf: _Pdf, cx: float, cy: float, r: float = 7.5) -> None:
     pdf.line(cx - r * 0.1, cy + r * 0.36, cx + r * 0.45, cy - r * 0.3)
 
 
+def _pending(pdf: _Pdf, cx: float, cy: float, r: float = 7.5) -> None:
+    """Money still due: an amber circle with a white exclamation mark, drawn with shapes
+    (no font glyph), in the tick's place. A thin amber ring around it, like the tick's rays."""
+    pdf.set_draw_color(*AMBER)
+    pdf.set_line_width(0.6)
+    pdf.ellipse(cx - r - 2.6, cy - r - 2.6, 2 * (r + 2.6), 2 * (r + 2.6), style="D")
+    pdf.set_fill_color(*AMBER)
+    pdf.ellipse(cx - r, cy - r, 2 * r, 2 * r, style="F")
+    pdf.set_fill_color(255, 255, 255)
+    bar_w = r * 0.26
+    pdf.rect(cx - bar_w / 2, cy - r * 0.55, bar_w, r * 0.68, style="F", round_corners=True,
+             corner_radius=bar_w / 2)
+    dot = r * 0.3
+    pdf.ellipse(cx - dot / 2, cy + r * 0.3, dot, dot, style="F")
+
+
+def _status_icon(doc: dict) -> str:
+    """'tick' only when nothing is due; 'pending' for a bill and a part-paid receipt."""
+    if doc.get("icon") in ("tick", "pending"):
+        return doc["icon"]
+    return "tick" if doc.get("headline_tone", "green") == "green" else "pending"
+
+
 def _icon(pdf: _Pdf, kind: str, x: float, y: float, size: float = 8.0) -> None:
     bg, fg = _ICON_COLOURS[kind]
     pdf.set_fill_color(*bg)
@@ -237,8 +260,11 @@ def _render(doc: dict, height: float) -> tuple[_Pdf, float]:
             pdf.centred(line, 10, "B", colour=SLATE, h=5.5)
     y = pdf.get_y() + 3
 
-    # Green tick
-    _tick(pdf, PAGE_W / 2, y + 12)
+    # Green tick when nothing is due; an amber "pending" mark while money is due
+    if _status_icon(doc) == "tick":
+        _tick(pdf, PAGE_W / 2, y + 12)
+    else:
+        _pending(pdf, PAGE_W / 2, y + 12)
     y += 27
 
     # Headline box

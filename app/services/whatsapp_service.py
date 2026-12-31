@@ -805,6 +805,7 @@ def build_receipt(db: Session, order, payment) -> tuple[dict, dict, str]:  # noq
     doc = {
         "title": "Receipt",
         "store_name": _firm_name(db, order.organization_id),
+        "icon": "tick" if summary["settled"] else "pending",   # no green tick while money is still due
         "headline": "Payment Received!",
         "headline_amount": float(payment.amount or 0),
         "headline_caption": "Amount Paid",
@@ -834,6 +835,18 @@ def bill_figures(db: Session, order) -> tuple[float, float]:  # noqa: ANN001
     """(order total, balance due) as the bill shows them."""
     total = round(float(order.total or 0), 2)
     return total, round(max(total - _paid(db, order), 0.0), 2)
+
+
+def _bill_rows(total: float, balance: float) -> list[tuple[str, str, bool]]:
+    """Total, then "Paid so far" only when something was paid (a part payment), then the
+    balance due (client points 1229, item 2)."""
+    from app.core.whatsapp_pdf import money
+    paid = round(max(total - balance, 0.0), 2)
+    rows = [("Total Amount", money(total), False)]
+    if paid > 0.009:
+        rows.append(("Paid so far", money(paid), False))
+    rows.append(("Balance Due", money(balance), True))
+    return rows
 
 
 def bill_number(db: Session, order) -> str:  # noqa: ANN001
@@ -867,8 +880,8 @@ def build_bill(db: Session, order, delivery) -> tuple[dict, dict, str]:  # noqa:
         "items": _items(db, order),
         "totals": _totals(order),
         "total": total,
-        "payment_summary": {"label": PAYMENT_NOT_COMPLETED, "settled": False, "rows": [
-            ("Total Amount", money(total), False), ("Balance Due", money(balance), True)]},
+        "icon": "pending",                    # money is due: never the green tick
+        "payment_summary": {"label": PAYMENT_NOT_COMPLETED, "settled": False, "rows": _bill_rows(total, balance)},
         "keep_note": "Please clear the pending amount at the earliest.",
         "banner": _receipt_banner(db, order.organization_id),
     }
