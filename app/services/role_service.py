@@ -4,6 +4,7 @@ from app.core.permissions import (
     DEFAULT_ROLE_SETTINGS,
     NEW_ORG_ONLY_MODULES,
     default_role_matrices,
+    grant_collect_payment,
     normalize_permissions,
 )
 from app.models import STAFF_ROLE_NAME, Organization, Role, UserRole
@@ -52,6 +53,14 @@ def seed_default_roles(db: Session, organization_id: str) -> None:
                 if mod not in current_perms:
                     current_perms[mod] = acts
                     role.permissions = current_perms
+                    changed = True
+            if name == "Delivery Partner":
+                # Collect Payment for an existing firm's partner role: copied from its own
+                # Deliveries row, only while the role has no collect_payment row at all.
+                row = grant_collect_payment(current_perms)
+                if row is not None:
+                    current_perms["collect_payment"] = row
+                    role.permissions = dict(current_perms)
                     changed = True
     if changed:
         db.commit()

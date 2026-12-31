@@ -106,7 +106,10 @@ ADMIN_ACCESS_EXCLUDED_MODULES: frozenset[str] = frozenset({"roles"})
 
 # Modules whose all-false row is kept when a role is saved: storing the row is what
 # switches the role from the legacy fallback to the explicit choice.
-EXPLICIT_MODULES: frozenset[str] = frozenset(LEGACY_SOURCES) | {"roles", "object_fields", "appearance", "audit_log"}
+# collect_payment too: an Admin who unticks Collect Payment stores an all-false row, so the
+# default-role sync (grant_collect_payment) can tell "never set" from "switched off".
+EXPLICIT_MODULES: frozenset[str] = frozenset(LEGACY_SOURCES) | {
+    "roles", "object_fields", "appearance", "audit_log", "collect_payment"}
 
 # Friendlier names callers may send for a module, mapped to its canonical key. The
 # Roles screen can post "orders" and still be granting sales_orders.
@@ -340,6 +343,25 @@ NEW_ORG_ONLY_MODULES: frozenset[tuple[str, str]] = frozenset({
     # role's Deliveries row), never from the backfill.
     ("Delivery Partner", "collect_payment"),
 })
+
+
+def grant_collect_payment(perms: dict | None) -> dict | None:
+    """The collect_payment row a Delivery Partner role gets from its own Deliveries row (view <-
+    view, create <- create, nothing else), or None when the role already has a collect_payment
+    row (an Admin's choice, even all-false) or Deliveries grants neither. Same rule as
+    migrations e5f6a7b8c9d1 / f6a7b8c9d0e2; used by the default-role sync."""
+    perms = perms or {}
+    if isinstance(perms.get("collect_payment"), dict):
+        return None
+    src = {"view": False, "create": False}
+    for key in ("deliveries", "delivery"):
+        row = perms.get(key)
+        if isinstance(row, dict):
+            for a in src:
+                src[a] = src[a] or bool(row.get(a, False))
+    if not any(src.values()):
+        return None
+    return _perm(view=src["view"], create=src["create"])
 
 
 def normalize_permissions(permissions: dict | None) -> dict[str, dict[str, bool]]:
