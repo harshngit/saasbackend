@@ -521,3 +521,98 @@ No migration.
 Wider run: 73 files (WhatsApp, bill, receipt, delivery, order and client-point tests): **410 passed**. These fail, all on the known list, and none of the failures touch the bill or the PDF:
 - `test_delivery_surplus_redistribution`, `test_order_warehouse_integrity`, `test_delivery_day_end`, `test_payment_lock_order`, `test_order_create_atomic_and_locks`;
 - `test_delivery_confirm_performance`: 1 failed (54 queries, limit 50). It gives the same 54 on `ee9e3ec`, before this change.
+
+## Client points 1229, round 4 (2026-12-31)
+
+### Merge of main into dev
+
+`origin/main` (with `ebdf86d`, the vehicle session conflict fix) is merged into dev with a normal merge commit.
+- `d498048` and `ce3a56b` were already on dev as cherry-picks, so they are not duplicated. Only `ebdf86d`'s four files come in.
+- **One conflict**, in `app/services/dashboard_service.py`. Dev's payables block (`8605143`, the Supplier Outstanding rule) was kept, and main's older overdue-payables block was dropped, because dev already works that figure out.
+- **Alembic:** one head. `a9b0c1d2e3f5` appears once in the history.
+
+### Discount rule (Sushil, item 1)
+
+`POST /orders`, `POST /orders/create-and-deliver` and `PATCH /orders/{id}` refuse an order-level discount that is as big as the subtotal or bigger, when the subtotal is above 0:
+
+```json
+422 {"detail": {"code": "DISCOUNT_TOO_HIGH", "message": "The discount (1170.00) must be less than the order subtotal (1170.00).", "subtotal": 1170.0, "discount": 1170.0}}
+```
+
+- A discount of 0, or no discount, is fine. A subtotal of 0 works as before.
+- The check runs before any stock is locked, and nothing is saved when it fails.
+- Quotation conversion and Excel import use the same code, so the same rule applies to them. A quotation never sends an order-level discount.
+- Purchases are a separate module and are not affected.
+
+**Line discounts:**
+- A line may be discounted to 0: 100%, or a fixed discount equal to the line amount. An order made only of such lines has total 0, as before.
+- Before this change, a fixed line discount bigger than the line amount made a **negative** line. That gave negative tax and could make the order's total negative.
+- That case is now refused:
+
+```json
+422 {"detail": {"code": "LINE_DISCOUNT_TOO_HIGH", "line_amount": ..., "discount": ...}}
+```
+
+No migration.
+
+### Bill PDF (item 2)
+
+- **Icon:** the bill no longer shows the green tick. It shows an amber circle with an exclamation mark, drawn with shapes rather than a font character.
+- **Part payment:** when something has already been paid, the Payment Status box lists Total Amount, Paid so far and Balance Due. Without a part payment it lists Total Amount and Balance Due, as before.
+- **Receipts:** the tick now shows only when the order is fully paid. Before this change, a part-paid receipt also showed the green tick; it now shows the amber mark.
+
+No migration.
+
+### Manual Send Bill and collections waiting for approval (item 3)
+
+After the `NOT_DELIVERED` and `NOTHING_DUE` checks, `POST /orders/{id}/whatsapp/bill` and `/send-bill` refuse the bill when collections waiting for approval already cover the balance:
+
+```json
+409 {"detail": {"code": "COLLECTION_PENDING_APPROVAL", "message": "...", "pending_amount": 2000.0, "balance_due": 2000.0}}
+```
+
+Nothing is sent and nothing is saved.
+
+- **What counts as pending:** `delivery_collections` rows with `reconciliation_status = "recorded"`. They are counted the way Order Detail counts them: a collection on the order with no allocations counts its full amount, and one allocated to the order's invoices counts those allocations.
+- **Part cover:** the bill is still sent. It shows the approved figures only: the total, what has been paid and approved, and the balance due with nothing taken off for the pending money.
+- **Automatic bill:** unchanged. It is already skipped when anything was collected at that same delivery, even part of the balance.
+
+No migration.
+
+### Collect Payment for the Delivery Partner (item 6)
+
+New endpoints under `/collect-payment`:
+- search the firm's customers who owe money;
+- record a collection, which waits for approval;
+- list the partner's own collections made here.
+
+These use a new permission module, `collect_payment`.
+- **New firms:** the default Delivery Partner role gets it.
+- **Existing firms:** migration **`e5f6a7b8c9d1`** (on top of `d4e5f6a7b8c0`) gives existing Delivery Partner roles the row, copied from their own Deliveries row.
+
+An own-scope Delivery Partner can no longer plan a delivery for an order outside their own list: `POST /deliveries` returns 403 `ORDER_NOT_IN_YOUR_LIST`.
+
+**Open, for Sushil to decide:** a Delivery Partner can still create an order, including with create-and-deliver, for any customer of the firm. The existing van-sales flows and their tests rely on this, so it is not blocked.
+
+The full API is in `docs/collect-payment-api.md`.
+
+**Production order:** deploy, then `alembic upgrade head` (… → `d4e5f6a7b8c0` → `e5f6a7b8c9d1`).
+
+### Tests, round 4 (SQLite, each file in its own empty temp folder, WhatsApp mocked)
+
+**New test files:**
+
+| File | Result |
+|---|---|
+| `test_order_discount_limit` | 8 passed |
+| `test_bill_pdf_pending_icon` | 5 passed |
+| `test_send_bill_pending_collection` | 4 passed |
+| `test_collect_payment` | 10 passed |
+
+**Related files:** 46 files ran, covering orders, delivery, WhatsApp, bill, receipt, collections, roles and permissions, vehicles and the vehicle session. 301 tests passed in the full runs. The five files that failed on the order-create block (since removed) passed on the rerun, 56 tests in all.
+
+**Still failing, not caused by this change:**
+- `test_bulk_delete`: on the known list.
+- `test_collections_views`: 3 failed. It fails the same way on `5aa7cf4`, before this change.
+
+The other files on the known list were not run this round.
