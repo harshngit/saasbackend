@@ -448,6 +448,11 @@ def plan_delivery(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="order_id is not an order in your firm"
         )
+    # Own-scope Delivery Partner: only orders he may see (never another customer's; 1229 item 6).
+    if partner_scope.applies(db, user) and not partner_scope.sees_order(db, user, order):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={
+            "code": "ORDER_NOT_IN_YOUR_LIST",
+            "message": "You can plan deliveries only for orders in your own list."})
     if order.status in ("draft", "cancelled", "pending", "rejected", "awaiting_approval"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

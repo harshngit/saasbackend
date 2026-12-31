@@ -65,6 +65,11 @@ MODULES: list[str] = [
     "roles",
     "object_fields",
     "appearance",
+    # Collect Payment (client points 1229, item 6): search the firm's customers who owe
+    # money and record a collection (waits for approval). No legacy source: a role without
+    # the row has no access. Default Delivery Partner (new firms); existing Delivery
+    # Partner roles get it from migration e5f6a7b8c9d1, copied from their Deliveries row.
+    "collect_payment",
 ]
 
 # Per-screen modules split out of a broader one, and the module a role's right was read
@@ -186,6 +191,7 @@ MODULE_LABELS: dict[str, str] = {
     "roles": "Roles",
     "object_fields": "Object Fields",
     "appearance": "Appearance",
+    "collect_payment": "Collect Payment",
 }
 ACTION_LABELS: dict[str, str] = {
     "view": "View",
@@ -293,6 +299,8 @@ def _base_role_matrices() -> dict[str, dict[str, dict[str, bool]]]:
             "attendance": _full(),
             "customers": _view_only(),
             "sales_orders": _perm(create=True),
+            # Collect Payment: search + own list (view) and record (create); never approve.
+            "collect_payment": _perm(view=True, create=True),
             "products": _view_only(),
             "inventory": _view_only(),
             "leaves": _perm(view=True, create=True, edit=True, delete=True),
@@ -328,6 +336,9 @@ NEW_ORG_ONLY_MODULES: frozenset[tuple[str, str]] = frozenset({
     ("Accountant", "accounts_payable"),
     ("Accountant", "supplier_payments"),
     ("Accountant", "supplier_invoices"),
+    # Collect Payment: existing firms get it from migration e5f6a7b8c9d1 (copied from the
+    # role's Deliveries row), never from the backfill.
+    ("Delivery Partner", "collect_payment"),
 })
 
 
