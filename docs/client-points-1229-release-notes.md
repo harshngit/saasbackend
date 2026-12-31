@@ -592,7 +592,13 @@ These use a new permission module, `collect_payment`.
 
 An own-scope Delivery Partner can no longer plan a delivery for an order outside their own list: `POST /deliveries` returns 403 `ORDER_NOT_IN_YOUR_LIST`.
 
-**Open, for Sushil to decide:** a Delivery Partner can still create an order, including with create-and-deliver, for any customer of the firm. The existing van-sales flows and their tests rely on this, so it is not blocked.
+**Sushil's decision (31 Dec):** a Delivery Partner creates orders only for the customers in his own list.
+- **His own list:** the same rule his customer list uses (`partner_scope.customer_condition`). That is customers assigned to him (which includes the ones he creates himself), customers on a delivery assigned to him, and customers on an order he delivered or was assigned.
+- **Error:** 403 `CUSTOMER_NOT_IN_YOUR_LIST`. Nothing is saved.
+- **Routes:** `POST /orders`, `POST /orders/create-and-deliver` (van sales), quotation conversion and Excel import. All four create orders through `order_service.place_order`, which checks the rule.
+- **Not limited:** Admins, Accountants, other roles, and partners with Admin Access.
+- **Collect Payment customers** can be collected from, never ordered for.
+- **Tests:** the three test files that broke (`test_create_and_deliver`, `test_vehicle_session_conflict`, `test_order_pay_previous_balance`) now create their test customer assigned to the partner. The rule was not weakened and no test was removed.
 
 The full API is in `docs/collect-payment-api.md`.
 

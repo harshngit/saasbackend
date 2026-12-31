@@ -132,11 +132,33 @@ This lists the caller's own collections made through Collect Payment, newest fir
 
 ## What the partner still cannot do
 
-He cannot create an order, a create-and-deliver order or a delivery for a customer outside his own list:
-- `POST /orders` and `POST /orders/create-and-deliver` return 403 with code `CUSTOMER_NOT_IN_YOUR_LIST`.
-- `POST /deliveries` for an order outside his list returns 403 with code `ORDER_NOT_IN_YOUR_LIST`.
+**Customers found through Collect Payment can only be collected from. They can never be ordered for.**
 
-Partners with Admin Access, and Admins, are not limited by this.
+A Delivery Partner creates orders only for the customers in his own list. His own list is the same list `GET /customers` shows him. It holds customers who:
+- are assigned to him (sales rep), which includes customers he created himself;
+- are on a delivery assigned to him;
+- are on an order he delivered or was assigned.
+
+For any other customer:
+
+| Route | HTTP | Code |
+|---|---|---|
+| `POST /orders` | 403 | `CUSTOMER_NOT_IN_YOUR_LIST` |
+| `POST /orders/create-and-deliver` (van sales) | 403 | `CUSTOMER_NOT_IN_YOUR_LIST` |
+| Quotation conversion and Excel import, if he has those rights | 403 | `CUSTOMER_NOT_IN_YOUR_LIST` |
+| `POST /deliveries`, for an order outside his list | 403 | `ORDER_NOT_IN_YOUR_LIST` |
+
+Error body:
+
+```json
+{"detail": {"code": "CUSTOMER_NOT_IN_YOUR_LIST", "message": "You can create orders only for customers in your own list."}}
+```
+
+Nothing is saved when an order is refused.
+
+Who is not limited: Admins, owners, Accountants, other roles, and Delivery Partners with Admin Access.
+
+App: the order and van-sales customer picker should use the partner's own `GET /customers` list, never the Collect Payment search.
 
 ## Suggested screens and flow (app)
 
