@@ -181,6 +181,9 @@ class MeResponse(BaseModel):
     permissions: dict[str, dict[str, bool]] = {}
     # True for admin/super_admin (full access in their scope); false for staff.
     full_access: bool = False
+    # True for a staff user whose role has Admin Access (client points 1229): `permissions`
+    # then has every module but Roles (unless granted); Plans / Billing stay Admin only.
+    admin_access: bool = False
     # `own` means list endpoints return only this user's own/assigned records.
     data_scope: str = "all"
     # True once this account has signed in with an OTP texted to its staff number.

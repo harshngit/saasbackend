@@ -245,6 +245,11 @@ class Settings(BaseSettings):
     msg91_wa_bill_template: str = ""
     # Approved template order: {{1}} name, {{2}} order/invoice no., {{3}} company, {{4}} total, {{5}} balance due.
     msg91_wa_bill_body_vars: str = "customer_name,bill_number,store_name,order_total,balance_due"
+    # DEV safety net (client points 1229, D): comma-separated phone numbers. When set and not
+    # empty, customer WhatsApp goes ONLY to these numbers (normalised like the sender does);
+    # every other send is recorded as "skipped". Empty / unset = no restriction (production).
+    # A secret on dev (deploy_dev.ps1 -Secret WHATSAPP_TEST_ALLOWLIST); never in the repo.
+    whatsapp_test_allowlist: str = ""
     # Invoices go out on WhatsApp only when a user presses Send (POST .../whatsapp/invoice).
     # True brings back the old automatic invoice send on delivery / pickup / invoicing.
     # Payment receipts are not affected by this setting.

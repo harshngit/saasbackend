@@ -228,7 +228,9 @@ def _assert_full(body: dict, c: dict) -> None:
 
 
 @pytest.mark.parametrize("who, assigned", [
-    ("admin", None), ("partner", None), ("officer", "officer"), ("manager", "teammate"), ("viewer", None),
+    # partner: an own-scope Delivery Partner sees a customer assigned to them (client points
+    # 2026-12-29: not every customer of the firm any more).
+    ("admin", None), ("partner", "partner"), ("officer", "officer"), ("manager", "teammate"), ("viewer", None),
 ])
 def test_in_scope_customer_full_response(r2_fake, who, assigned):
     """viewer: a role with NO sales_orders / payments / visits permission, scope all."""

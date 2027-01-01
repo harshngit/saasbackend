@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core import scoping
 from app.core.database import get_db
-from app.core.deps import get_current_user, has_permission, require_entitlement, require_permission, require_unlocked_org
+from app.core.deps import get_current_user, has_permission, require_any_permission, require_entitlement, require_permission, require_unlocked_org
 from app.core.pagination import paginate
 from app.models import User
 from app.models.delivery_day_end import DAY_END_STATUSES, DeliveryDayEnd
@@ -21,18 +21,22 @@ router = APIRouter(
     dependencies=[Depends(require_entitlement("sales.deliveries"))],
 )
 
-_view = require_permission("deliveries", "view")
+# Day End screen = `day_end`; reviewing them = `day_end_approvals` (client points 1229;
+# both were Deliveries before -- see app.core.permissions.LEGACY_SOURCES).
+_own = require_permission("day_end", "view")
+_view = require_any_permission(("day_end", "view"), ("day_end_approvals", "view"))
 
 DAY_END_APPROVE_DETAIL = (
     "You don't have permission to approve or reject a Day-End: this needs the "
-    "Deliveries > Approve permission on your role."
+    "Day End Approvals > Approve permission on your role (Deliveries > Approve on a role "
+    "not yet given the Day End Approvals row)."
 )
 
 
 def require_day_end_approve(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> User:
-    """Approve / reject a Day-End: the role needs Deliveries > Approve (Admins are not
+    """Approve / reject a Day-End: the role needs Day End Approvals > Approve (Admins are not
     permission-checked). Same rule as collections reconcile / void, with a Day-End message."""
-    if not has_permission(db, user, "deliveries", "approve"):
+    if not has_permission(db, user, "day_end_approvals", "approve"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=DAY_END_APPROVE_DETAIL)
     return user
 
@@ -63,7 +67,7 @@ def current_day_end(
     business_date: date | None = Query(default=None, description="Defaults to today (organization timezone)"),
     delivery_partner_id: str | None = Query(
         default=None, description="Admins / all-scope reviewers only; a delivery partner always sees their own"),
-    user: User = Depends(_view),
+    user: User = Depends(_own),
     db: Session = Depends(get_db),
 ) -> DayEndOut:
     """The partner's day: delivery counts and expected collections, live while open,
@@ -85,7 +89,7 @@ def current_day_end(
 @router.post("/submit", response_model=DayEndOut)
 def submit_day_end(
     payload: DayEndSubmit,
-    user: User = Depends(_view),
+    user: User = Depends(_own),
     _unlocked: User = Depends(require_unlocked_org),
     db: Session = Depends(get_db),
 ) -> DayEndOut:

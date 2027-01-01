@@ -80,6 +80,44 @@ def stored_line_pricing(item) -> dict:  # noqa: ANN001
     return {"value": value, "rate": rate, "inclusive_tax": inclusive_tax}
 
 
+def check_order_discount(subtotal: float, discount) -> None:  # noqa: ANN001
+    """Client points 1229, item 1: an order-level discount must be less than the subtotal.
+    422 DISCOUNT_TOO_HIGH when the subtotal is above 0 and the discount is as big or bigger
+    (it would make the order free or negative). 0 / no discount, or a subtotal of 0, pass."""
+    subtotal = round(float(subtotal or 0), 2)
+    discount = round(float(discount or 0), 2)
+    if subtotal > 0 and discount > 0 and discount >= subtotal:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "DISCOUNT_TOO_HIGH",
+                "message": (f"The discount ({discount:.2f}) must be less than the order subtotal "
+                            f"({subtotal:.2f})."),
+                "subtotal": subtotal,
+                "discount": discount,
+            },
+        )
+
+
+def check_line_discount(product_name: str, gross: float, disc_amount: float) -> None:
+    """A line's own discount may bring the line to 0 (e.g. 100 %), never below: a fixed
+    discount above the line amount made a negative line, negative tax and could make the
+    whole order negative. 422 LINE_DISCOUNT_TOO_HIGH."""
+    gross = round(float(gross or 0), 2)
+    disc_amount = round(float(disc_amount or 0), 2)
+    if disc_amount > gross:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "LINE_DISCOUNT_TOO_HIGH",
+                "message": (f"The discount on {product_name} ({disc_amount:.2f}) is more than the line "
+                            f"amount ({gross:.2f})."),
+                "line_amount": gross,
+                "discount": disc_amount,
+            },
+        )
+
+
 def apply_line_tax(items, priced: list[dict], order_discount) -> float:  # noqa: ANN001
     """Split the order-level discount over the lines and set each line's GST on what is
     left. Returns the order's total line tax."""
@@ -129,6 +167,20 @@ def _preload_products(db: Session, product_ids) -> list:  # noqa: ANN001
             kept[product.id] = product
     return [kept[pid] for pid in ids if pid in kept]
 
+def check_customer_in_partner_list(db: Session, user: User, customer: Customer) -> None:
+    """Sushil (1229, item 6): a Delivery Partner whose role sees only its own records may
+    create orders only for the customers in his own list -- the same rule his customer list
+    uses (app.core.partner_scope.customer_condition: assigned to him, which includes the
+    ones he created, or on a delivery / order of his). Collect Payment customers can be
+    collected from, never ordered for. Admins, Accountants, other roles and partners with
+    Admin Access are not limited. 403 CUSTOMER_NOT_IN_YOUR_LIST."""
+    from app.core import partner_scope
+    if partner_scope.applies(db, user) and not partner_scope.sees_customer(db, user, customer):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={
+            "code": "CUSTOMER_NOT_IN_YOUR_LIST",
+            "message": "You can create orders only for customers in your own list."})
+
+
 def place_order(
     db: Session,
     user: User,
@@ -167,6 +219,9 @@ def place_order(
     """
     org_id = customer.organization_id
     org = getattr(user, "organization", None) or db.get(Organization, org_id)
+
+    # Every order route (POST /orders, create-and-deliver, quotation conversion, import).
+    check_customer_in_partner_list(db, user, customer)
 
     entitlement_service.check_entitlement(db, org, "sales.orders")
 
@@ -265,6 +320,7 @@ def place_order(
         disc_pct = getattr(line, "discount_percent", None) or 0
         if disc_amount == 0 and disc_pct > 0:
             disc_amount = round(gross * disc_pct / 100, 2)
+        check_line_discount(product.name, gross, disc_amount)
         # The line's own rate, else the product's. Never a hardcoded figure — an
         # invoice raised later bills this snapshot.
         rate = line.tax_rate if line.tax_rate is not None else product.tax_rate
@@ -306,6 +362,9 @@ def place_order(
                 "product_name": product.name,
             }
         )
+
+    # Refused before any stock is locked or anything is written.
+    check_order_discount(subtotal, order_level_discount)
 
     # Can the warehouse actually cover it? When creating a draft we skip this
     # check; it will run at confirm time.
@@ -662,6 +721,7 @@ def update_order(
             disc_pct = getattr(line, "discount_percent", None) or 0
             if disc_amount == 0 and disc_pct > 0:
                 disc_amount = round(gross * disc_pct / 100, 2)
+            check_line_discount(product.name, gross, disc_amount)
             rate = line.tax_rate if line.tax_rate is not None else product.tax_rate
             value, inclusive_tax = gst_calc.pre_tax_value(
                 gross - disc_amount, rate, gst_calc.effective_tax_inclusive(product, variant))
@@ -700,6 +760,9 @@ def update_order(
                 }
             )
 
+        # The discount sent now, else the order's own, against the new subtotal.
+        check_order_discount(subtotal, payload.discount if payload.discount is not None else order.discount)
+
         # Check stock shortages if order is already active (not draft)
         if order.status != "draft" and order.warehouse_id:
             short = stock_service.shortages(db, order.warehouse_id, wanted)
@@ -733,6 +796,7 @@ def update_order(
         # Items were not replaced, but discount / tax or warehouse might have changed
         recalculate = False
         if payload.discount is not None:
+            check_order_discount(order.subtotal, payload.discount)
             order.discount = payload.discount
             recalculate = True
             # The discount is before tax: re-split it and re-tax the stored lines (unless

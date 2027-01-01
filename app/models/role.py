@@ -43,6 +43,9 @@ class Role(Base):
 
     # { "<module>": { "view": bool, "create": bool, ... }, ... } — deny-by-default.
     permissions: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    # Admin Access (client points 1229, feature 5): holders get everything an Admin can do
+    # except Plans / Billing and Roles. See role_service.has_admin_access.
+    admin_access: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(

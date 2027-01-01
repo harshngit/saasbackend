@@ -63,7 +63,7 @@ def get_driver_active_vehicle(db: Session, org_id: str, driver_id: str) -> Vehic
     """
     if not driver_id or not org_id:
         return None
-    return (
+    assigned = (
         db.query(Vehicle)
         .filter(
             Vehicle.organization_id == org_id,
@@ -72,6 +72,25 @@ def get_driver_active_vehicle(db: Session, org_id: str, driver_id: str) -> Vehic
             Vehicle.is_active.is_(True),
         )
         .order_by(Vehicle.updated_at.desc(), Vehicle.created_at.desc(), Vehicle.id.desc())
+        .first()
+    )
+    if assigned is not None:
+        return assigned
+    # A vehicle need not have an assigned delivery partner (the partner is chosen at Vehicle
+    # Loading): then it is the vehicle of the partner's open run, if that vehicle is active.
+    from app.models import VehicleLoading
+    return (
+        db.query(Vehicle)
+        .join(VehicleLoading, VehicleLoading.vehicle_id == Vehicle.id)
+        .filter(
+            VehicleLoading.organization_id == org_id,
+            VehicleLoading.delivery_partner_id == driver_id,
+            VehicleLoading.status.in_(("active", "pending_approval")),
+            Vehicle.organization_id == org_id,
+            Vehicle.status == "active",
+            Vehicle.is_active.is_(True),
+        )
+        .order_by((VehicleLoading.status == "active").desc(), VehicleLoading.date.desc(), VehicleLoading.id.desc())
         .first()
     )
 
@@ -1358,6 +1377,10 @@ def confirm(
         order = db.get(SalesOrder, delivery.sales_order_id) if delivery.sales_order_id else None
         if order is not None:
             _settle_order_fulfilment(db, order, actor_id=user.id)
+            # Unpaid with a balance due: the BILL goes out on WhatsApp after the commit
+            # (decided then; at most once per delivery; never fails or slows the confirm).
+            from app.services import whatsapp_service
+            whatsapp_service.queue_auto_bill(db, delivery)
 
     with perf.stage("history_events"):
         record_history(

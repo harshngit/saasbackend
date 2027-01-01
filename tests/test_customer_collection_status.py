@@ -215,6 +215,9 @@ def test_delivery_partner_gets_the_status_on_the_customer_list(firm):
     with SessionLocal() as s:                            # partner A on the firm's built-in role
         role = s.query(Role).filter(Role.organization_id == firm["org"], Role.name == "Delivery Partner").one()
         s.get(User, firm["a_id"]).role_id = role.id
+        # An own-scope partner sees only customers tied to them (client points 2026-12-29).
+        from app.models import Customer
+        s.get(Customer, firm["cust"]).assigned_sales_officer_id = firm["a_id"]
         s.commit()
     r = client.get("/customers", headers=firm["a"], params={"is_active": True, "page_size": 100})
     assert r.status_code == 200, r.text

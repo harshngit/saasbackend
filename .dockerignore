@@ -1,0 +1,26 @@
+.git
+.github
+.venv
+venv
+__pycache__
+*.pyc
+.env
+scratch
+tests
+test_smoke.py
+*.txt
+!requirements.txt
+worker
+node_modules
+
+# Dev/Phase 2: keep local data and junk out of the image
+*.db
+*.sqlite
+*.sqlite3
+.env*
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.claude
+review_patches
+.wrangler-dev-dryrun

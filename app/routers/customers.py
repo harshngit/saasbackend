@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, lazyload, selectinload
 
 from app.core.database import get_db
-from app.core import scoping
+from app.core import partner_scope, scoping
 from app.core.deps import get_current_user, has_permission, require_entitlement, require_permission, require_unlocked_org
 from app.core.files import content_disposition, delete_replaced_file, get_bytes, safe_filename, save_upload
 from app.models import Customer, CustomerDocument, CustomerPayment, DeliveryCollection, Invoice, StoredFile, User
@@ -100,7 +100,11 @@ def _owned_customer(db: Session, customer_id: str, user: User) -> Customer:
     )
     if record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
-    if not _is_delivery_partner(user) and not scoping.owns_record(db, user, record, "assigned_sales_officer_id"):
+    if partner_scope.applies(db, user):
+        # Own-scope Delivery Partner: only customers tied to them (partner_scope).
+        if not partner_scope.sees_customer(db, user, record):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+    elif not _is_delivery_partner(user) and not scoping.owns_record(db, user, record, "assigned_sales_officer_id"):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
     return record
 
@@ -306,7 +310,9 @@ def list_customers(
         ).correlate(Customer).scalar_subquery()
         collectable = sa_func.coalesce(Customer.outstanding_balance, 0) - awaiting
         query = query.filter(collectable >= 0.005 if has_collectable else collectable < 0.005)
-    if not _is_delivery_partner(user):
+    if partner_scope.applies(db, user):
+        query = query.filter(partner_scope.customer_condition(user))
+    elif not _is_delivery_partner(user):
         query = scoping.owned_by(query, db, user, Customer.assigned_sales_officer_id)
 
     query = apply_sorting(

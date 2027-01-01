@@ -28,13 +28,15 @@ from app.schemas.workflow_settings import (
     InvoiceSettingsUpdate,
     InvoiceTemplateCatalog,
 )
-from app.services import activity_service, theme_service
+from app.services import activity_service, role_service, theme_service
 
 logger = logging.getLogger("crm.settings")
 
 router = APIRouter(tags=["settings"])
 
 _ADMIN = require_system_role(SystemRole.ADMIN)
+# Appearance screen (theme): Admin, or a role with Appearance > Edit (client points 1229).
+_APPEARANCE = require_permission("appearance", "edit")
 # Reading what an invoice preview / print needs: anyone who can view invoices (Admins always).
 _INVOICE_READER = require_any_permission(("invoices", "view"))
 
@@ -178,7 +180,7 @@ def get_organization_theme(
 @router.patch("/organization/theme", dependencies=[Depends(require_unlocked_org)], response_model=OrganizationThemeOut)
 def update_organization_theme(
     payload: OrganizationThemeUpdate,
-    admin: User = Depends(_ADMIN),
+    admin: User = Depends(_APPEARANCE),
     db: Session = Depends(get_db),
 ) -> OrganizationThemeOut:
     """Change one or more theme fields (custom_enabled, mode, primary_color, overlay_opacity).
@@ -202,7 +204,7 @@ def update_organization_theme(
 def upload_theme_background(
     request: Request,
     file: UploadFile = File(...),
-    admin: User = Depends(_ADMIN),
+    admin: User = Depends(_APPEARANCE),
     db: Session = Depends(get_db),
 ) -> OrganizationThemeOut:
     """Upload the theme's background image (PNG/JPEG/WebP, up to 5 MB).
@@ -229,7 +231,7 @@ def upload_theme_background(
 
 @router.delete("/organization/theme/background", dependencies=[Depends(require_unlocked_org)], response_model=OrganizationThemeOut)
 def delete_theme_background(
-    admin: User = Depends(_ADMIN),
+    admin: User = Depends(_APPEARANCE),
     db: Session = Depends(get_db),
 ) -> OrganizationThemeOut:
     """Delete the theme's background image, setting background_image_url to null
@@ -248,7 +250,7 @@ def delete_theme_background(
 
 @router.post("/organization/theme/reset", dependencies=[Depends(require_unlocked_org)], response_model=OrganizationThemeOut)
 def reset_organization_theme(
-    admin: User = Depends(_ADMIN),
+    admin: User = Depends(_APPEARANCE),
     db: Session = Depends(get_db),
 ) -> OrganizationThemeOut:
     """Reset the theme to documented defaults: custom_enabled=false, mode=light,
@@ -288,7 +290,7 @@ def get_payment_gateway(
     org = _org(admin)
     gateway = invoice_payment_link_service.get_gateway(db, org.id)
     out = invoice_payment_link_service.format_gateway_out(gateway, org.id)
-    if admin.effective_system_role not in (SystemRole.ADMIN.value, SystemRole.SUPER_ADMIN.value):
+    if not role_service.is_full_access(admin):
         out = PaymentGatewayOut(is_active=out.is_active, configured=out.configured, mode=out.mode,
                                 key_id=None, verified_at=None, webhook_url=None, required_events=[])
     return out
