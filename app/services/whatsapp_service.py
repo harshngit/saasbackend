@@ -799,13 +799,16 @@ def build_invoice(db: Session, order, invoice) -> tuple[bytes, dict, str]:  # no
     org = db.get(Organization, order.organization_id)
     content = invoice_pdf_bytes(db, org, invoice)
     values = _common(db, order)
+    # Paid and balance as the bill shows them (bill_figures): approved money on the order's
+    # invoices, a Collect Payment collection (no order_id) included, plus order advances.
+    total, balance = bill_figures(db, order)
     values.update(
         invoice_number=invoice.invoice_number,
         invoice_date=_local(db, order.organization_id, invoice.invoice_date).strftime("%d %b %Y"),
         invoice_amount=_amount_text(invoice.total),
         amount=_amount_text(invoice.total),
-        paid_amount=_amount_text(_paid(db, order)),
-        balance_due=_amount_text(max(float(order.total or 0) - _paid(db, order), 0.0)),
+        paid_amount=_amount_text(round(max(total - balance, 0.0), 2)),
+        balance_due=_amount_text(balance),
         delivery_date=_local(db, order.organization_id, None).strftime("%d %b %Y"),
     )
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in invoice.invoice_number)
