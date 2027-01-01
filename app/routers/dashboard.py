@@ -15,6 +15,7 @@ from app.schemas.dashboard import (
 )
 from app.schemas.staff_overview import DELIVERY, SALES
 from app.schemas.sales_order import OrderOut
+from app.schemas.whatsapp import PartnerWhatsAppStatusOut
 from app.services import dashboard_service, role_service, staff_overview_service
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
@@ -208,9 +209,13 @@ def list_delivery_partner_company_orders(
     user: User = Depends(_view),
     db: Session = Depends(get_db),
 ) -> PaginatedResponse[SalesOrder]:
-    """Read-only company-wide orders list for the authenticated delivery partner."""
+    """Read-only company-wide orders list for the authenticated delivery partner. Each row
+    carries the same money fields as GET /orders/{id} (paid_amount, remaining_balance,
+    remaining_amount, previous_balance, total_due, unreconciled_collection_amount,
+    payment_status), built in batch for the page -- the partner app's amount source."""
+    from app.routers.sales_orders import _ORDER_LIST_LOADING, _order_context, _order_out
     org_id = _org_id(user)
-    return dashboard_service.list_delivery_partner_company_orders(
+    page_out = dashboard_service.list_delivery_partner_company_orders(
         db,
         org_id,
         page=page,
@@ -221,5 +226,49 @@ def list_delivery_partner_company_orders(
         search=search,
         sort_by=sort_by,
         sort_order=sort_order,
+        options=_ORDER_LIST_LOADING,
     )
+    ctx = _order_context(db, page_out.items)
+    page_out.items = [_order_out(db, o, ctx=ctx) for o in page_out.items]
+    return page_out
 
+
+
+@router.get("/delivery-partner/orders/{order_ref}/whatsapp", response_model=PartnerWhatsAppStatusOut)
+def delivery_partner_order_whatsapp(
+    order_ref: str,
+    user: User = Depends(_view),
+    db: Session = Depends(get_db),
+) -> dict:
+    """WhatsApp history (invoices, receipts, bills) of one order, for a Delivery Partner.
+    `order_ref` is the order id or its order number. Only an order in the partner's own list
+    (the ORDER_NOT_IN_YOUR_LIST rule of own-scope partners; a partner who sees all records
+    sees the firm's orders). Phones masked; no document links or tokens. Other roles keep
+    GET /orders/{id}/whatsapp."""
+    from app.core import partner_scope
+    from app.models import WhatsAppMessage
+    from app.schemas.whatsapp import WhatsAppMessageOut
+    from app.services import delivery_service, whatsapp_service
+
+    org_id = _org_id(user)
+    if not delivery_service.is_delivery_partner(db, user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={
+            "code": "DELIVERY_PARTNER_ONLY", "message": "This route is for Delivery Partners."})
+    order = db.query(SalesOrder).filter(
+        SalesOrder.organization_id == org_id,
+        (SalesOrder.id == order_ref) | (SalesOrder.order_number == order_ref),
+    ).first()
+    if order is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+    if partner_scope.applies(db, user) and not partner_scope.sees_order(db, user, order):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={
+            "code": "ORDER_NOT_IN_YOUR_LIST", "message": "This order is not in your list."})
+    reason = whatsapp_service.unavailable_reason(db, org_id)
+    rows = []
+    if whatsapp_service.log_available(db):
+        rows = (db.query(WhatsAppMessage)
+                .filter(WhatsAppMessage.order_id == order.id, WhatsAppMessage.organization_id == org_id)
+                .order_by(WhatsAppMessage.created_at.desc()).all())
+    messages = [WhatsAppMessageOut.model_validate(r).model_dump() for r in rows]
+    return {"order_id": order.id, "order_number": order.order_number,
+            "available": reason is None, "unavailable_reason": reason, "messages": messages}

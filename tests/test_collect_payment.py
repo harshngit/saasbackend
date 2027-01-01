@@ -21,7 +21,7 @@ from tests.test_delivery_payment_not_completed import (  # noqa: E402,F401  (wa:
     PHONE, _delivered, _firm, _order, _partner, client, wa,
 )
 
-FIELDS = {"id", "name", "phone", "area", "pending_amount"}
+FIELDS = {"id", "name", "business_name", "phone", "area", "pending_amount"}
 
 
 def _search(h, q):  # noqa: ANN001, ANN202

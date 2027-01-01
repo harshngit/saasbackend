@@ -973,8 +973,11 @@ def list_delivery_partner_company_orders(
     search: str | None = None,
     sort_by: str | None = None,
     sort_order: str | None = None,
+    options: tuple = (),
 ) -> PaginatedResponse[SalesOrder]:
     query = db.query(SalesOrder).filter(SalesOrder.organization_id == org_id)
+    if options:
+        query = query.options(*options)
 
     if status_filter:
         mapped = workflow.LEGACY_ORDER_STATUS.get(status_filter)

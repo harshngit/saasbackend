@@ -372,6 +372,22 @@ def amount_due(db: Session, delivery: Delivery, ctx: dict | None = None) -> floa
     return credit_display_service.order_due(db, order, (order.total or 0) - paid, cache)
 
 
+def order_remaining_balance(db: Session, delivery: Delivery, ctx: dict | None = None) -> float:
+    """The order's remaining_balance exactly as GET /orders/{id} and the partner order list
+    show it: its payable invoices' due (credit applied). Differs from amount_due only by
+    design: amount_due is the order total less money received, so it also counts a part of
+    the order not invoiced yet and the value of a returned invoice."""
+    if not delivery.sales_order_id:
+        return 0.0
+    order = db.get(SalesOrder, delivery.sales_order_id)
+    if order is None:
+        return 0.0
+    if ctx is None:
+        return credit_display_service.shown_order_due(db, order)
+    return credit_display_service.shown_order_due(
+        db, order, ctx["order_invoices"].get(order.id, []), ctx.setdefault("credit_views", {}))
+
+
 def previous_pending_balance(db: Session, delivery: Delivery, ctx: dict | None = None) -> float:
     """The customer's receivable/pending balance immediately before the current order/delivery financial impact.
 
@@ -1565,6 +1581,7 @@ def sync_delivery_view(db: Session, delivery: Delivery, ctx: dict | None = None)
             "total": order.total,
         } if order is not None else None,
         "amount_due": amount_due(db, delivery, ctx),
+        "order_remaining_balance": order_remaining_balance(db, delivery, ctx),
         "previous_pending_balance": previous_pending_balance(db, delivery, ctx),
         "pod": {
             "photo_file_ids": list(delivery.pod_photo_file_ids or []),

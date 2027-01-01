@@ -69,12 +69,13 @@ def _org_id(user: User) -> str:
 
 
 def _no_partner(db: Session, user: User) -> None:
-    """Vehicles are back-office records: a Delivery Partner never creates or deletes one,
-    whatever its role grants (the partner is chosen at Vehicle Loading)."""
+    """Vehicles are back-office records: a Delivery Partner never creates, edits or deletes
+    one, whatever its role grants (the partner is chosen at Vehicle Loading). Checked before
+    the vehicle is looked up, so an unknown id gives 403 too. Admin Access is unchanged."""
     from app.services import delivery_service, role_service
     if not role_service.is_full_access(user) and delivery_service.is_delivery_partner(db, user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                            detail="A delivery partner cannot create or delete vehicles")
+                            detail="A delivery partner cannot create, edit or delete vehicles")
 
 
 def _owned(db: Session, vehicle_id: str, org_id: str, user: User | None = None) -> Vehicle:
@@ -263,6 +264,7 @@ def update_vehicle(
     _unlocked: User = Depends(require_unlocked_org),
     db: Session = Depends(get_db),
 ) -> VehicleOut:
+    _no_partner(db, user)
     org_id = _org_id(user)
     vehicle = _owned(db, vehicle_id, org_id, user)
     data = payload.model_dump(exclude_unset=True)
