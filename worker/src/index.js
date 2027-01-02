@@ -87,6 +87,12 @@ const ENV_KEYS = [
   "READ_REQUEST_TIMEOUT_SECONDS"
 ];
 
+// Leading / trailing spaces, tabs, \r and \n removed; the inside of a value is kept and
+// non-strings pass through unchanged.
+export function trimEnvValue(value) {
+  return typeof value === "string" ? value.trim() : value;
+}
+
 export class CrmSaasBackend extends Container {
   defaultPort = 8000;      // uvicorn port (Dockerfile)
   sleepAfter = "30m";      // idle time before the container sleeps
@@ -96,7 +102,8 @@ export class CrmSaasBackend extends Container {
     super(ctx, env);
     this.envVars = {};
     for (const key of ENV_KEYS) {
-      if (env[key] !== undefined) this.envVars[key] = env[key];
+      // Strings are trimmed (a secret saved as "true\n" crashed the app at start).
+      if (env[key] !== undefined) this.envVars[key] = trimEnvValue(env[key]);
     }
   }
 }
