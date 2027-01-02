@@ -72,8 +72,10 @@ def f() -> dict:
     product = client.post("/products", json={"name": f"Rice {uuid.uuid4().hex[:4]}",
                                              "pricing": {"selling_price": 100}, "opening_stock": 50}, headers=ah)
     assert product.status_code == 201, product.text
-    customer = client.post("/customers", json={"name": f"Rahul {uuid.uuid4().hex[:4]}", "phone": "9876543210"},
-                           headers=ah)
+    # In the first partner's own list (he places the orders): partners order only for their
+    # own customers (Sushil, 1229 item 6).
+    customer = client.post("/customers", json={"name": f"Rahul {uuid.uuid4().hex[:4]}", "phone": "9876543210",
+                                               "assigned_sales_officer_id": partners[0][0]}, headers=ah)
     assert customer.status_code == 201, customer.text
     return {"org": org_id, "ah": ah, "dp": partners[0][0], "ph": partners[0][1], "dp2": partners[1][0],
             "veh": vehicles, "product": product.json()["id"], "customer": customer.json()["id"]}

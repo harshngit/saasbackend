@@ -51,9 +51,37 @@ class WhatsAppStatusOut(BaseModel):
     messages: list[WhatsAppMessageOut]    # newest first
 
 
+class PartnerWhatsAppMessageOut(BaseModel):
+    """A WhatsApp history row for the Delivery Partner app: no document link, no requester."""
+    id: str
+    kind: str                       # receipt | invoice | bill
+    trigger: str                    # auto | manual
+    status: str                     # queued | sent | failed | skipped
+    error: str | None = None
+    to_phone: str | None = None     # masked, e.g. +91******10
+    document_name: str | None = None
+    payment_id: str | None = None
+    invoice_id: str | None = None
+    delivery_id: str | None = None
+    created_at: datetime
+    sent_at: datetime | None = None
+
+
+class PartnerWhatsAppStatusOut(BaseModel):
+    order_id: str
+    order_number: str
+    available: bool
+    unavailable_reason: str | None = None
+    messages: list[PartnerWhatsAppMessageOut]   # newest first
+
+
 class WhatsAppReceiptSend(BaseModel):
     payment_id: str
 
 
 class WhatsAppInvoiceSend(BaseModel):
     invoice_id: str | None = None   # omit for the order's latest invoice
+
+
+class WhatsAppBillSend(BaseModel):
+    delivery_id: str | None = None   # omit for the order's latest delivered delivery (or none)

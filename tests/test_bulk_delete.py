@@ -150,11 +150,22 @@ def test_permission_catalog_registers_missing_modules():
     check("Admin's full-access matrix includes supplier_invoices:delete", full["supplier_invoices"]["delete"] is True)
 
     defaults = p.default_role_matrices()
+    acc = defaults["Accountant"]
     check(
-        "the catalog fix did not grant any seeded role new access",
-        "supplier_invoices" not in defaults["Accountant"]
-        and "supplier_payments" not in defaults["Accountant"]
-        and "accounts_payable" not in defaults["Accountant"],
+        "new firms' default Accountant has the payables rows from its Invoices row (Sushil, 1229)",
+        {a for a, v in acc["accounts_payable"].items() if v} == {"view"}
+        and {a for a, v in acc["supplier_payments"].items() if v} == {"view", "create", "approve"}
+        and {a for a, v in acc["supplier_invoices"].items() if v} == {"view", "create", "edit", "approve", "delete"},
+    )
+    check(
+        "the other seeded roles get no payables rows",
+        not any(m in defaults[r] for r in ("Sales Officer", "Delivery Partner")
+                for m in ("supplier_invoices", "supplier_payments", "accounts_payable")),
+    )
+    check(
+        "existing firms' default roles are never backfilled with them",
+        all(("Accountant", m) in p.NEW_ORG_ONLY_MODULES
+            for m in ("supplier_invoices", "supplier_payments", "accounts_payable")),
     )
 
 

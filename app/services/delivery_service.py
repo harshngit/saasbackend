@@ -63,7 +63,7 @@ def get_driver_active_vehicle(db: Session, org_id: str, driver_id: str) -> Vehic
     """
     if not driver_id or not org_id:
         return None
-    return (
+    assigned = (
         db.query(Vehicle)
         .filter(
             Vehicle.organization_id == org_id,
@@ -72,6 +72,25 @@ def get_driver_active_vehicle(db: Session, org_id: str, driver_id: str) -> Vehic
             Vehicle.is_active.is_(True),
         )
         .order_by(Vehicle.updated_at.desc(), Vehicle.created_at.desc(), Vehicle.id.desc())
+        .first()
+    )
+    if assigned is not None:
+        return assigned
+    # A vehicle need not have an assigned delivery partner (the partner is chosen at Vehicle
+    # Loading): then it is the vehicle of the partner's open run, if that vehicle is active.
+    from app.models import VehicleLoading
+    return (
+        db.query(Vehicle)
+        .join(VehicleLoading, VehicleLoading.vehicle_id == Vehicle.id)
+        .filter(
+            VehicleLoading.organization_id == org_id,
+            VehicleLoading.delivery_partner_id == driver_id,
+            VehicleLoading.status.in_(("active", "pending_approval")),
+            Vehicle.organization_id == org_id,
+            Vehicle.status == "active",
+            Vehicle.is_active.is_(True),
+        )
+        .order_by((VehicleLoading.status == "active").desc(), VehicleLoading.date.desc(), VehicleLoading.id.desc())
         .first()
     )
 
@@ -351,6 +370,22 @@ def amount_due(db: Session, delivery: Delivery, ctx: dict | None = None) -> floa
     # applied oldest invoice first, so this never asks for money the ledger says is settled.
     cache = ctx.setdefault("credit_views", {}) if ctx is not None else None
     return credit_display_service.order_due(db, order, (order.total or 0) - paid, cache)
+
+
+def order_remaining_balance(db: Session, delivery: Delivery, ctx: dict | None = None) -> float:
+    """The order's remaining_balance exactly as GET /orders/{id} and the partner order list
+    show it: its payable invoices' due (credit applied). Differs from amount_due only by
+    design: amount_due is the order total less money received, so it also counts a part of
+    the order not invoiced yet and the value of a returned invoice."""
+    if not delivery.sales_order_id:
+        return 0.0
+    order = db.get(SalesOrder, delivery.sales_order_id)
+    if order is None:
+        return 0.0
+    if ctx is None:
+        return credit_display_service.shown_order_due(db, order)
+    return credit_display_service.shown_order_due(
+        db, order, ctx["order_invoices"].get(order.id, []), ctx.setdefault("credit_views", {}))
 
 
 def previous_pending_balance(db: Session, delivery: Delivery, ctx: dict | None = None) -> float:
@@ -1358,6 +1393,10 @@ def confirm(
         order = db.get(SalesOrder, delivery.sales_order_id) if delivery.sales_order_id else None
         if order is not None:
             _settle_order_fulfilment(db, order, actor_id=user.id)
+            # Unpaid with a balance due: the BILL goes out on WhatsApp after the commit
+            # (decided then; at most once per delivery; never fails or slows the confirm).
+            from app.services import whatsapp_service
+            whatsapp_service.queue_auto_bill(db, delivery)
 
     with perf.stage("history_events"):
         record_history(
@@ -1542,6 +1581,7 @@ def sync_delivery_view(db: Session, delivery: Delivery, ctx: dict | None = None)
             "total": order.total,
         } if order is not None else None,
         "amount_due": amount_due(db, delivery, ctx),
+        "order_remaining_balance": order_remaining_balance(db, delivery, ctx),
         "previous_pending_balance": previous_pending_balance(db, delivery, ctx),
         "pod": {
             "photo_file_ids": list(delivery.pod_photo_file_ids or []),

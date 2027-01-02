@@ -21,11 +21,11 @@ router = APIRouter(
     dependencies=[Depends(require_entitlement("erp.purchase_returns"))],
 )
 
-_view = require_permission("purchases", "view")
-_create = require_permission("purchases", "create")
-_edit = require_permission("purchases", "edit")
-_approve = require_permission("purchases", "approve")
-_delete = require_permission("purchases", "delete")
+_view = require_permission("purchase_returns", "view")
+_create = require_permission("purchase_returns", "create")
+_edit = require_permission("purchase_returns", "edit")
+_approve = require_permission("purchase_returns", "approve")
+_delete = require_permission("purchase_returns", "delete")
 
 
 def _org_id(user: User) -> str:

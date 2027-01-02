@@ -54,6 +54,8 @@ const ENV_KEYS = [
   "MSG91_WA_RECEIPT_BODY_VARS",
   "MSG91_WA_BILL_TEMPLATE",
   "MSG91_WA_BILL_BODY_VARS",
+  // DEV safety net: customer WhatsApp only to these numbers (a secret; empty = no limit)
+  "WHATSAPP_TEST_ALLOWLIST",
 
   // Real client IP for rate limiting
   "CLIENT_IP_HEADER",
@@ -66,6 +68,9 @@ const ENV_KEYS = [
   "LOG_LEVEL",
   "PERF_LOG",
   "RUN_STARTUP_MIGRATIONS",
+  // Alembic: SET LOCAL timeouts for the startup migration (optional, defaults 5s / 60s)
+  "MIGRATION_LOCK_TIMEOUT",
+  "MIGRATION_STATEMENT_TIMEOUT",
   "DB_POOL_PRE_PING",
   "DB_IDLE_PING_SECONDS",
   "DB_POOL_SIZE",
@@ -82,6 +87,12 @@ const ENV_KEYS = [
   "READ_REQUEST_TIMEOUT_SECONDS"
 ];
 
+// Leading / trailing spaces, tabs, \r and \n removed; the inside of a value is kept and
+// non-strings pass through unchanged.
+export function trimEnvValue(value) {
+  return typeof value === "string" ? value.trim() : value;
+}
+
 export class CrmSaasBackend extends Container {
   defaultPort = 8000;      // uvicorn port (Dockerfile)
   sleepAfter = "30m";      // idle time before the container sleeps
@@ -91,7 +102,8 @@ export class CrmSaasBackend extends Container {
     super(ctx, env);
     this.envVars = {};
     for (const key of ENV_KEYS) {
-      if (env[key] !== undefined) this.envVars[key] = env[key];
+      // Strings are trimmed (a secret saved as "true\n" crashed the app at start).
+      if (env[key] !== undefined) this.envVars[key] = trimEnvValue(env[key]);
     }
   }
 }

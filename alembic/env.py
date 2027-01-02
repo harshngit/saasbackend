@@ -17,6 +17,9 @@ model metadata rather than duplicating either:
   a second engine from alembic.ini.
 """
 
+import logging
+import os
+import re
 from logging.config import fileConfig
 
 from alembic import context
@@ -54,6 +57,61 @@ config.set_main_option(
     settings.sqlalchemy_database_url.replace("%", "%%"),
 )
 target_metadata = Base.metadata
+
+# ---------------------------------------------------------------------------
+# Migration timeouts (PostgreSQL only)
+#
+# ALTER TABLE needs an ACCESS EXCLUSIVE lock. One open transaction on that table would make the
+# migration wait forever, and every app query queued behind it would wait too. lock_timeout makes
+# the migration give up instead; statement_timeout stops one runaway statement.
+#
+# Both are set with SET LOCAL, so they last only for the migration transaction: never for the
+# database, the role or other sessions (also safe through a transaction-mode pooler). A migration
+# that uses autocommit_block() commits that transaction, so statements after it run without these
+# timeouts.
+#
+# Override with the env vars MIGRATION_LOCK_TIMEOUT / MIGRATION_STATEMENT_TIMEOUT: a positive
+# integer (milliseconds) or a Postgres duration such as 500ms, 5s, 2min, 1h. Anything else logs a
+# warning and the default is used. These are read from the process environment only, not .env.
+# ---------------------------------------------------------------------------
+_log = logging.getLogger("alembic.env")
+_DEFAULT_LOCK_TIMEOUT = "5s"
+_DEFAULT_STATEMENT_TIMEOUT = "60s"
+_TIMEOUT_RE = re.compile(r"([1-9][0-9]{0,9})\s*(us|ms|s|min|h|d)?")
+_UNIT_MS = {"us": 0.001, "ms": 1, None: 1, "s": 1000, "min": 60_000, "h": 3_600_000, "d": 86_400_000}
+_MAX_TIMEOUT_MS = 2_147_483_647  # Postgres' upper limit for both settings
+
+
+def _timeout_setting(name: str, default: str) -> str:
+    """Value of env var `name` as a safe Postgres duration, or `default` (warning) if invalid."""
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    value = raw.strip()
+    match = _TIMEOUT_RE.fullmatch(value)
+    if match:
+        ms = int(match.group(1)) * _UNIT_MS[match.group(2)]
+        if 1 <= ms <= _MAX_TIMEOUT_MS:
+            return value
+    _log.warning(
+        "%s=%r is not a positive integer (ms) or a Postgres duration like 5s / 2min "
+        "(at least 1ms, at most about 24 days); using the default %s.",
+        name, value[:40], default,
+    )
+    return default
+
+
+def _apply_migration_timeouts(connection) -> None:
+    """SET LOCAL lock_timeout / statement_timeout on PostgreSQL; does nothing on any other database."""
+    if connection.dialect.name != "postgresql":
+        return
+    lock = _timeout_setting("MIGRATION_LOCK_TIMEOUT", _DEFAULT_LOCK_TIMEOUT)
+    statement = _timeout_setting("MIGRATION_STATEMENT_TIMEOUT", _DEFAULT_STATEMENT_TIMEOUT)
+    # Values are validated by _TIMEOUT_RE above (digits, optional space, unit), so quoting is safe.
+    connection.exec_driver_sql(f"SET LOCAL lock_timeout = '{lock}'")
+    connection.exec_driver_sql(f"SET LOCAL statement_timeout = '{statement}'")
+    _log.info("Migration timeouts: lock_timeout=%s, statement_timeout=%s (this transaction only)",
+              lock, statement)
 
 
 def run_migrations_offline() -> None:
@@ -95,6 +153,7 @@ def run_migrations_online() -> None:
         )
 
         with context.begin_transaction():
+            _apply_migration_timeouts(connection)
             context.run_migrations()
 
 

@@ -10,7 +10,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import require_entitlement, require_permission, require_unlocked_org
+from app.core.deps import require_any_permission, require_entitlement, require_permission, require_unlocked_org
 from app.core.pagination import paginate
 from app.models import Product, ProductVariant, StockMovement, StockReservation, User, Warehouse, WarehouseStock
 from app.schemas.inventory import StockMovementOut
@@ -34,10 +34,16 @@ router = APIRouter(
     dependencies=[Depends(require_entitlement("erp.warehouses"))],
 )
 
-_view = require_permission("inventory", "view")
-_create = require_permission("inventory", "create")
-_edit = require_permission("inventory", "edit")
-_delete = require_permission("inventory", "delete")
+# Warehouses screen (master data) = `warehouses` module (was inventory until client points
+# 1229). Stock positions, adjustments and movements are inventory screens and stay there.
+# The list also feeds warehouse pickers on inventory screens, so inventory view reads it.
+_view = require_permission("warehouses", "view")
+_pick = require_any_permission(("warehouses", "view"), ("inventory", "view"))
+_create = require_permission("warehouses", "create")
+_edit = require_permission("warehouses", "edit")
+_delete = require_permission("warehouses", "delete")
+_stock_view = require_permission("inventory", "view")
+_stock_edit = require_permission("inventory", "edit")
 
 
 def _org_id(user: User) -> str:
@@ -103,7 +109,7 @@ def _clear_other_defaults(db: Session, org_id: str, keep_id: str | None) -> None
 
 @router.get("", response_model=list[WarehouseOut])
 def list_warehouses(
-    user: User = Depends(_view),
+    user: User = Depends(_pick),
     is_active: bool | None = Query(default=None),
     db: Session = Depends(get_db),
 ) -> list[Warehouse]:
@@ -207,7 +213,7 @@ def _stock_rows(db: Session, warehouse: Warehouse, products: list) -> list[Stock
 def stock_positions(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
-    user: User = Depends(_view),
+    user: User = Depends(_stock_view),
     warehouse_id: str | None = Query(default=None, description="Defaults to the firm's default warehouse"),
     product_id: str | None = Query(default=None),
     search: str | None = Query(default=None),
@@ -360,7 +366,7 @@ def update_warehouse(
 def adjust_stock(
     warehouse_id: str,
     payload: StockAdjustment,
-    user: User = Depends(_edit),
+    user: User = Depends(_stock_edit),
     _unlocked: User = Depends(require_unlocked_org),
     db: Session = Depends(get_db),
 ) -> StockRow:
@@ -518,7 +524,7 @@ def list_warehouse_movements(
     movement_type: str | None = Query(default=None),
     sort_by: str | None = Query(default=None, description="Field to sort by"),
     sort_order: str | None = Query(default=None, description="Sort order: asc or desc"),
-    user: User = Depends(_view),
+    user: User = Depends(_stock_view),
     db: Session = Depends(get_db),
 ) -> PaginatedResponse[StockMovementOut]:
     """Canonical read API for warehouse stock movement audit ledger."""

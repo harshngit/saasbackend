@@ -3,7 +3,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import require_entitlement, require_system_role, require_unlocked_org
+from app.core.deps import require_entitlement, require_permission, require_unlocked_org
 from app.core.permissions import catalog, normalize_permissions
 from app.models import Role, SystemRole, User
 from app.schemas.role import RoleCreate, RoleOut, RoleUpdate
@@ -16,7 +16,22 @@ router = APIRouter(
     dependencies=[Depends(require_entitlement("employee.roles_permissions"))],
 )
 
-_ADMIN = require_system_role(SystemRole.ADMIN)
+# Roles screen: an Admin, or a role with the Roles permission (client points 1229). A role
+# with Admin Access does NOT get Roles from it (app.core.permissions.ADMIN_ACCESS_EXCLUDED_MODULES).
+_ADMIN = require_permission("roles", "view")
+_CREATE = require_permission("roles", "create")
+_EDIT = require_permission("roles", "edit")
+_DELETE = require_permission("roles", "delete")
+
+
+def _guard_sensitive(admin: User, role: Role | None, sets_admin_access: bool) -> None:
+    """Only a real Admin turns Admin Access on or off, or edits a role that has it or the
+    role they hold themselves -- so a Roles permission cannot be used to raise oneself."""
+    if role_service.is_admin(admin):
+        return
+    if sets_admin_access or (role is not None and (role.admin_access or role.id == admin.role_id)):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Only an Admin can change Admin Access or edit this role")
 
 
 def _get_owned_role(db: Session, role_id: str, admin: User) -> Role:
@@ -59,7 +74,7 @@ def list_roles(
 @router.post("", dependencies=[Depends(require_unlocked_org)], response_model=RoleOut, status_code=status.HTTP_201_CREATED)
 def create_role(
     payload: RoleCreate,
-    admin: User = Depends(_ADMIN),
+    admin: User = Depends(_CREATE),
     db: Session = Depends(get_db),
 ) -> RoleOut:
     """Admin creates a role and sets its permission matrix.
@@ -72,6 +87,7 @@ def create_role(
     module with no granted action is dropped (deny-by-default). GET /roles/catalog
     lists the canonical keys.
     """
+    _guard_sensitive(admin, None, bool(payload.admin_access))
     org_service.lock_org(db, admin.organization_id)
     if role_service.name_taken(db, admin.organization_id, payload.name):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A role with this name already exists")
@@ -101,6 +117,7 @@ def create_role(
         data_scope=data_scope,
         is_default=False,
         permissions=normalize_permissions(permissions),
+        admin_access=bool(payload.admin_access),
     )
     db.add(role)
     db.commit()
@@ -122,7 +139,7 @@ def get_role(
 def update_role(
     role_id: str,
     payload: RoleUpdate,
-    admin: User = Depends(_ADMIN),
+    admin: User = Depends(_EDIT),
     db: Session = Depends(get_db),
 ) -> RoleOut:
     """Edit a role's name, workspace, description, data scope and/or permissions.
@@ -130,6 +147,8 @@ def update_role(
     holding the role on their next request — nothing is copied onto the users."""
     role = _get_owned_role(db, role_id, admin)
     data = payload.model_dump(exclude_unset=True)
+    _guard_sensitive(admin, role, data.get("admin_access") is not None
+                     and bool(data["admin_access"]) != bool(role.admin_access))
 
     if "name" in data and data["name"] != role.name:
         org_service.lock_org(db, admin.organization_id)
@@ -141,6 +160,8 @@ def update_role(
             setattr(role, field, data[field])
     if data.get("permissions") is not None:
         role.permissions = normalize_permissions(data["permissions"])
+    if data.get("admin_access") is not None:
+        role.admin_access = bool(data["admin_access"])
 
     db.commit()
     db.refresh(role)
@@ -165,7 +186,7 @@ def _check_role_deletable(db: Session, role: Role) -> None:
 @router.delete("/bulk-delete", dependencies=[Depends(require_unlocked_org)], response_model=BulkDeleteResult)
 def bulk_delete_roles(
     payload: BulkDelete,
-    admin: User = Depends(_ADMIN),
+    admin: User = Depends(_DELETE),
     db: Session = Depends(get_db),
 ) -> BulkDeleteResult:
     """Admin only: delete several custom roles at once (1-100 ids). All or nothing:
@@ -173,6 +194,7 @@ def bulk_delete_roles(
     no user (400) before any is deleted."""
     roles = [_get_owned_role(db, rid, admin) for rid in dict.fromkeys(payload.ids)]
     for role in roles:
+        _guard_sensitive(admin, role, False)
         _check_role_deletable(db, role)
     for role in roles:
         db.delete(role)
@@ -183,13 +205,14 @@ def bulk_delete_roles(
 @router.delete("/{role_id}", dependencies=[Depends(require_unlocked_org)], status_code=status.HTTP_204_NO_CONTENT)
 def delete_role(
     role_id: str,
-    admin: User = Depends(_ADMIN),
+    admin: User = Depends(_DELETE),
     db: Session = Depends(get_db),
 ) -> None:
     """Delete a custom role. The seeded defaults cannot be deleted (edit their
     permissions instead), and a role still held by staff is refused — reassign
     those users first."""
     role = _get_owned_role(db, role_id, admin)
+    _guard_sensitive(admin, role, False)
     _check_role_deletable(db, role)
     db.delete(role)
     db.commit()

@@ -4,7 +4,7 @@ import time
 
 # Python prints only WARNING and above until logging is configured, so without this the
 # INFO lines (push / email / reminder status, "N accepted") never reach the container logs.
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(levelname)s [%(name)s] %(message)s")
+logging.basicConfig(level=(os.getenv("LOG_LEVEL") or "INFO").strip() or "INFO", format="%(levelname)s [%(name)s] %(message)s")
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -98,6 +98,7 @@ from app.routers import (
     roles,
     sales_orders,
     create_and_deliver,
+    collect_payment,
     order_whatsapp,
     settings as settings_router,
     suppliers,
@@ -389,6 +390,7 @@ app.include_router(products.router)
 app.include_router(inventory.router)
 app.include_router(warehouses.router)
 app.include_router(suppliers.router)
+app.include_router(collect_payment.router)
 app.include_router(create_and_deliver.router)   # before sales_orders: /orders/create-and-deliver
 app.include_router(sales_orders.router)
 app.include_router(order_whatsapp.router)

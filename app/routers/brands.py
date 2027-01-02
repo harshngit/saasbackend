@@ -25,10 +25,10 @@ router = APIRouter(
 )
 
 # Brands are part of product management — gated by the `products` module, same as categories.
-_view = require_permission("products", "view")
-_create = require_permission("products", "create")
-_edit = require_permission("products", "edit")
-_delete = require_permission("products", "delete")
+_view = require_permission("brands", "view")
+_create = require_permission("brands", "create")
+_edit = require_permission("brands", "edit")
+_delete = require_permission("brands", "delete")
 
 
 def _org_id(user: User) -> str:

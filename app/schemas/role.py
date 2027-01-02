@@ -40,6 +40,14 @@ _SCOPE_HELP = (
 )
 
 
+_ADMIN_ACCESS_HELP = (
+    "Admin Access: holders of this role can do everything an Admin can, except Plans / "
+    "Billing and Roles (those need a real Admin; Roles can still be granted through the "
+    "`roles` permission row). Only an Admin can turn it on or off. A Delivery Partner role "
+    "with Admin Access can also approve vehicle closures and create / delete vehicles."
+)
+
+
 class RoleOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -51,6 +59,7 @@ class RoleOut(BaseModel):
     data_scope: DataScopeOut = Field(default=DEFAULT_DATA_SCOPE, description=_SCOPE_HELP)
     is_default: bool
     permissions: PermissionMatrix
+    admin_access: bool = Field(default=False, description=_ADMIN_ACCESS_HELP)
     # How many staff currently hold this role — the Roles screen shows it, and it
     # is why a delete can be refused.
     assigned_users: int = 0
@@ -67,6 +76,7 @@ class RoleCreate(BaseModel):
     description: str | None = Field(default=None, max_length=500)
     data_scope: DataScope = Field(default="all", description=_SCOPE_HELP)
     permissions: PermissionMatrix = Field(default_factory=dict)
+    admin_access: bool = Field(default=False, description=_ADMIN_ACCESS_HELP)
     reference_role_id: str | None = Field(
         default=None,
         description=(
@@ -92,6 +102,7 @@ class RoleUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=500)
     data_scope: DataScope | None = Field(default=None, description=_SCOPE_HELP)
     permissions: PermissionMatrix | None = None
+    admin_access: bool | None = Field(default=None, description=_ADMIN_ACCESS_HELP)
 
     @field_validator("name")
     @classmethod
@@ -111,3 +122,4 @@ class RoleBriefOut(BaseModel):
     workspace: str | None = None
     data_scope: DataScopeOut = DEFAULT_DATA_SCOPE
     is_default: bool = False
+    admin_access: bool = False

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import require_permission
+from app.core.deps import get_current_user, has_permission
 from app.models import User
 from app.models.organization import Organization
 from app.schemas.report import ReportResponse
@@ -14,8 +14,35 @@ from app.services import report_service
 
 router = APIRouter(prefix="/reports", tags=["reports"])
 
-_view = require_permission("reports", "view")
-_export = require_permission("reports", "export")
+# Each financial-statement / overview screen has its own permission module (client points
+# 1229); every other report type stays on `reports`.
+REPORT_MODULES: dict[str, str] = {
+    "sales-overview": "sales_overview",
+    "profit-loss": "profit_loss",
+    "statement-of-pl": "profit_loss",
+    "notes-to-pl": "profit_loss",
+    "balance-sheet": "balance_sheet",
+    "notes-to-balance-sheet": "balance_sheet",
+    "cash-flow-sheet": "cash_flow",
+    "customer-outstanding": "receivables",
+}
+
+
+def report_module(report_type: str) -> str:
+    return REPORT_MODULES.get(report_type, "reports")
+
+
+def _report_guard(action: str):
+    def _guard(report_type: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> User:
+        if not has_permission(db, user, report_module(report_type), action):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                detail="You do not have permission to perform this action")
+        return user
+    return _guard
+
+
+_view = _report_guard("view")
+_export = _report_guard("export")
 
 
 def _org_id(user: User) -> str:

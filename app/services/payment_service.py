@@ -110,6 +110,48 @@ def split_over(invoices: list[Invoice], amount: float) -> list[tuple[Invoice, fl
     return out
 
 
+def split_customer_collection(db: Session, org_id: str, customer_id: str, invoices: list[Invoice],
+                              amount: float) -> list[tuple[Invoice, float]]:
+    """The split of a general customer collection (Collect Payment; no delivery, no order, no
+    allocations given): `invoices` oldest first, each up to what it REALLY still owes -- the
+    figure the order screen shows (credit_display_service: the customer's unattached credit
+    and credit notes taken off oldest first) -- less what the customer's other collections
+    still waiting for approval have already placed on it. An invoice the order screen shows
+    as paid gets nothing. Whatever is left over is not allocated (as split_over).
+
+    Without credit, credit notes or other waiting collections this is exactly split_over."""
+    from sqlalchemy import func as _func
+
+    from app.models import DeliveryCollection, DeliveryCollectionAllocation
+    from app.services import credit_display_service
+
+    view = credit_display_service.view(db, org_id, customer_id)
+    waiting = dict(
+        db.query(DeliveryCollectionAllocation.invoice_id, _func.coalesce(_func.sum(DeliveryCollectionAllocation.amount), 0.0))
+        .join(DeliveryCollection, DeliveryCollection.id == DeliveryCollectionAllocation.delivery_collection_id)
+        .filter(DeliveryCollection.organization_id == org_id,
+                DeliveryCollection.customer_id == customer_id,
+                DeliveryCollection.reconciliation_status == "recorded")
+        .group_by(DeliveryCollectionAllocation.invoice_id)
+        .all()
+    )
+    out: list[tuple[Invoice, float]] = []
+    remaining = round(amount, 2)
+    for inv in invoices:
+        if remaining <= 0:
+            break
+        due = outstanding(inv)
+        if view is not None and inv.id in view.invoice_due:
+            due = min(due, view.invoice_due[inv.id])
+        due = round(due - float(waiting.get(inv.id) or 0.0), 2)
+        if due <= 0.009:
+            continue
+        part = round(min(remaining, due), 2)
+        out.append((inv, part))
+        remaining = round(remaining - part, 2)
+    return out
+
+
 def order_open_due(db: Session, org_id: str, order_id: str) -> tuple[bool, float]:
     """(has payable invoices, what they still owe in all) for an order."""
     invoices = order_invoices(db, org_id, order_id)

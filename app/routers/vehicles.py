@@ -11,8 +11,9 @@ from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core import partner_scope
 from app.core.database import get_db
-from app.core.deps import require_entitlement, require_permission, require_unlocked_org
+from app.core.deps import require_any_permission, require_entitlement, require_permission, require_unlocked_org
 from app.core.pagination import paginate
 from app.core.sorting import apply_sorting
 from app.models import Delivery, User, Vehicle, VehicleAssignmentHistory, VehicleLoading
@@ -34,10 +35,13 @@ router = APIRouter(
     dependencies=[Depends(require_entitlement("sales.vehicles"))],
 )
 
-_view = require_permission("vehicle_stock", "view")
-_create = require_permission("vehicle_stock", "create")
-_edit = require_permission("vehicle_stock", "edit")
-_delete = require_permission("vehicle_stock", "delete")
+# Vehicles screen = `vehicles` module (was vehicle_stock until client points 1229). The
+# list and detail also serve the Vehicle Loading screen's vehicle picker.
+_view = require_permission("vehicles", "view")
+_pick = require_any_permission(("vehicles", "view"), ("vehicle_loading", "view"))
+_create = require_permission("vehicles", "create")
+_edit = require_permission("vehicles", "edit")
+_delete = require_permission("vehicles", "delete")
 
 VEHICLE_SORTABLE_FIELDS = {
     "vehicle_number": Vehicle.vehicle_number,
@@ -64,9 +68,22 @@ def _org_id(user: User) -> str:
     return user.organization_id
 
 
-def _owned(db: Session, vehicle_id: str, org_id: str) -> Vehicle:
+def _no_partner(db: Session, user: User) -> None:
+    """Vehicles are back-office records: a Delivery Partner never creates, edits or deletes
+    one, whatever its role grants (the partner is chosen at Vehicle Loading). Checked before
+    the vehicle is looked up, so an unknown id gives 403 too. Admin Access is unchanged."""
+    from app.services import delivery_service, role_service
+    if not role_service.is_full_access(user) and delivery_service.is_delivery_partner(db, user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="A delivery partner cannot create, edit or delete vehicles")
+
+
+def _owned(db: Session, vehicle_id: str, org_id: str, user: User | None = None) -> Vehicle:
     vehicle = db.get(Vehicle, vehicle_id)
     if vehicle is None or vehicle.organization_id != org_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found")
+    # An own-scope Delivery Partner reaches only the vehicles tied to them.
+    if user is not None and partner_scope.applies(db, user) and not partner_scope.sees_vehicle(db, user, vehicle):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found")
     return vehicle
 
@@ -99,10 +116,12 @@ def list_vehicles(
     is_active: bool | None = Query(default=None),
     status_filter: str | None = Query(default=None, alias="status"),
     default_driver_id: str | None = Query(default=None),
-    user: User = Depends(_view),
+    user: User = Depends(_pick),
     db: Session = Depends(get_db),
 ) -> PaginatedResponse[VehicleOut]:
     query = db.query(Vehicle).filter(Vehicle.organization_id == _org_id(user))
+    if partner_scope.applies(db, user):
+        query = query.filter(partner_scope.vehicle_condition(user))
     if is_active is not None:
         query = query.filter(Vehicle.is_active == is_active)
     if status_filter:
@@ -142,6 +161,7 @@ def create_vehicle(
     _unlocked: User = Depends(require_unlocked_org),
     db: Session = Depends(get_db),
 ) -> VehicleOut:
+    _no_partner(db, user)
     org_id = _org_id(user)
     if _number_taken(db, org_id, payload.vehicle_number):
         raise HTTPException(
@@ -171,6 +191,10 @@ def create_vehicle(
         vehicle_number=payload.vehicle_number,
         vehicle_type=payload.vehicle_type,
         capacity_kg=payload.capacity_kg,
+        make=payload.make,
+        model=payload.model,
+        year=payload.year,
+        notes=payload.notes,
         default_driver_id=payload.default_driver_id,
         status=vehicle_status,
         is_active=is_active,
@@ -226,9 +250,9 @@ def _clear_runs_for_reassignment(db: Session, user: User, org_id: str, vehicle_i
 
 @router.get("/{vehicle_id}", response_model=VehicleOut)
 def get_vehicle(
-    vehicle_id: str, user: User = Depends(_view), db: Session = Depends(get_db)
+    vehicle_id: str, user: User = Depends(_pick), db: Session = Depends(get_db)
 ) -> VehicleOut:
-    vehicle = _owned(db, vehicle_id, _org_id(user))
+    vehicle = _owned(db, vehicle_id, _org_id(user), user)
     return _vehicle_out(vehicle)
 
 
@@ -240,8 +264,9 @@ def update_vehicle(
     _unlocked: User = Depends(require_unlocked_org),
     db: Session = Depends(get_db),
 ) -> VehicleOut:
+    _no_partner(db, user)
     org_id = _org_id(user)
-    vehicle = _owned(db, vehicle_id, org_id)
+    vehicle = _owned(db, vehicle_id, org_id, user)
     data = payload.model_dump(exclude_unset=True)
 
     if data.get("vehicle_number") and _number_taken(
@@ -351,7 +376,7 @@ def list_vehicle_assignments(
 ) -> list[VehicleAssignmentHistoryOut]:
     """Retrieve historical driver assignments for a vehicle."""
     org_id = _org_id(user)
-    vehicle = _owned(db, vehicle_id, org_id)
+    vehicle = _owned(db, vehicle_id, org_id, user)
 
     history = (
         db.query(VehicleAssignmentHistory)
@@ -382,7 +407,7 @@ def get_vehicle_activity(
 ) -> list[VehicleActivityOut]:
     """Lightweight aggregation API for Vehicle Detail Activity timeline."""
     org_id = _org_id(user)
-    vehicle = _owned(db, vehicle_id, org_id)
+    vehicle = _owned(db, vehicle_id, org_id, user)
     activities = []
 
     # 1. Driver Assignments / Unassignments
@@ -474,6 +499,7 @@ def bulk_delete_vehicles(
     Refused if any vehicle is referenced in delivery records or has an active loading session.
     Atomic (all-or-nothing).
     """
+    _no_partner(db, user)
     org_id = _org_id(user)
     unique_ids = list(dict.fromkeys(payload.ids))
     vehicles = (
@@ -538,8 +564,9 @@ def delete_vehicle(
 ) -> None:
     """Remove a vehicle. Refused while a delivery still names it — a challan already
     records that this van carried the goods. Deactivate it instead."""
+    _no_partner(db, user)
     org_id = _org_id(user)
-    vehicle = _owned(db, vehicle_id, org_id)
+    vehicle = _owned(db, vehicle_id, org_id, user)
     used = db.query(Delivery).filter(Delivery.vehicle_id == vehicle.id).count()
     if used:
         raise HTTPException(

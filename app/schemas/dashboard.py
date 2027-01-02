@@ -50,9 +50,10 @@ class ReceivablesPayables(BaseModel):
     overdue_receivables: float
     overdue_payables: float
     overdue_after_days: int = Field(
-        description="Payables only: how many days after its invoice date an unpaid purchase "
-                    "bill counts as overdue. Overdue receivables use each invoice's due date "
-                    "(its invoice date when it has none), as the Customer Outstanding report does"
+        description="Kept for older apps; no figure uses it now. Overdue receivables use each "
+                    "invoice's due date (its invoice date when it has none), as the Customer "
+                    "Outstanding report does. Overdue payables use each supplier invoice's due "
+                    "date (never overdue when it has none), as the Supplier Outstanding report does"
     )
 
 

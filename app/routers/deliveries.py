@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session, joinedload, lazyload
 from app.core.database import get_db
 from app.core.deps import get_current_user, has_permission, require_entitlement, require_permission, require_unlocked_org
 from app.core.files import content_disposition, document_filename
-from app.core import business_time, perf, scoping, workflow
+from app.core import business_time, partner_scope, perf, scoping, workflow
 from app.core.sorting import apply_sorting
 from app.models.enums import UserRole
 from app.models import (
@@ -31,7 +31,7 @@ from app.models import (
     DeliveryItem,
 )
 from app.core import notification_types as nt
-from app.services import collection_dates, day_end_service
+from app.services import collection_dates, day_end_service, role_service
 from app.services import (
     delivery_redistribution_service,
     delivery_service,
@@ -448,6 +448,11 @@ def plan_delivery(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="order_id is not an order in your firm"
         )
+    # Own-scope Delivery Partner: only orders he may see (never another customer's; 1229 item 6).
+    if partner_scope.applies(db, user) and not partner_scope.sees_order(db, user, order):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={
+            "code": "ORDER_NOT_IN_YOUR_LIST",
+            "message": "You can plan deliveries only for orders in your own list."})
     if order.status in ("draft", "cancelled", "pending", "rejected", "awaiting_approval"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1492,7 +1497,7 @@ def _lock_collection(db: Session, collection_id: str, org_id: str) -> DeliveryCo
 
 
 def _is_accountant_or_admin(user: User) -> bool:
-    if user.system_role == "admin" or user.effective_system_role == "admin":
+    if role_service.is_full_access(user):
         return True
     if user.role == UserRole.ACCOUNTANT:
         return True
@@ -1535,7 +1540,7 @@ def _filtered_collections(
 
     data_scope = getattr(user.role_detail, "data_scope", "all") if user.role_detail else "all"
     if _is_delivery_partner(user) or data_scope == "own":
-        if user.system_role != "admin" and user.effective_system_role != "admin":
+        if not role_service.is_full_access(user):
             q = q.filter(DeliveryCollection.delivery_partner_id == user.id)
     else:
         # The collector is stored as delivery_partner_id; collected_by_user_id is the
@@ -1809,7 +1814,9 @@ def _pending_collections_view(db, user, *, search, customer_id, page, page_size,
         Customer.is_active.is_(True),
         collectable > 0.005,
     )
-    if not _is_delivery_partner(user):
+    if partner_scope.applies(db, user):
+        q = q.filter(partner_scope.customer_condition(user))
+    elif not _is_delivery_partner(user):
         q = scoping.owned_by(q, db, user, Customer.assigned_sales_officer_id)
     if customer_id:
         q = q.filter(Customer.id == customer_id)
@@ -2008,7 +2015,7 @@ def get_delivery_collection(
 
     data_scope = getattr(user.role_detail, "data_scope", "all") if user.role_detail else "all"
     if _is_delivery_partner(user) or data_scope == "own":
-        if user.system_role != "admin" and user.effective_system_role != "admin":
+        if not role_service.is_full_access(user):
             if coll.delivery_partner_id != user.id:
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access to this collection is unauthorized")
 
@@ -2114,7 +2121,7 @@ def record_general_customer_collection(
 
         data_scope = getattr(user.role_detail, "data_scope", "all") if user.role_detail else "all"
         if _is_delivery_partner(user) or data_scope == "own":
-            if user.system_role != "admin" and user.effective_system_role != "admin":
+            if not role_service.is_full_access(user):
                 if delivery.delivery_partner_id != user.id:
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
@@ -2217,7 +2224,23 @@ def record_general_customer_collection(
             .order_by(Invoice.invoice_date.asc(), Invoice.created_at.asc(), Invoice.id.asc())
             .all()
         )
-        allocations_to_create.extend(payment_service.split_over(open_invoices, payload.amount))
+        if delivery is None:
+            # No delivery, no order (Collect Payment): each invoice takes at most what it
+            # really owes -- the order screen's figure, after the customer's unattached credit
+            # -- less money other waiting collections already put on it. Before, the raw
+            # invoice due was used, so with credit the money landed on invoices the order
+            # screen shows as paid and never reached the newest order.
+            split = payment_service.split_customer_collection(db, org_id, customer.id, open_invoices, payload.amount)
+            placed = round(sum(a for _, a in split), 2)
+            free_left = any(round(a, 2) <= 0 for _, a in split)
+            if placed > round(payload.amount, 2) + 0.009 or free_left:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail={
+                    "code": "SPLIT_MISMATCH",
+                    "message": f"The split ({placed:.2f}) does not match the amount ({payload.amount:.2f}).",
+                })
+            allocations_to_create.extend(split)
+        else:
+            allocations_to_create.extend(payment_service.split_over(open_invoices, payload.amount))
 
     mode = payload.payment_mode or payload.payment_method or "cash"
 
@@ -2442,7 +2465,7 @@ def _create_delivery_collection(
     # Delivery Partner assignment check & tenant/ownership protection
     data_scope = getattr(user.role_detail, "data_scope", "all") if user.role_detail else "all"
     if _is_delivery_partner(user) or data_scope == "own":
-        if user.system_role != "admin" and user.effective_system_role != "admin":
+        if not role_service.is_full_access(user):
             if delivery.delivery_partner_id != user.id:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -2555,7 +2578,7 @@ def get_collections_for_delivery(
 
     data_scope = getattr(user.role_detail, "data_scope", "all") if user.role_detail else "all"
     if _is_delivery_partner(user) or data_scope == "own":
-        if user.system_role != "admin" and user.effective_system_role != "admin":
+        if not role_service.is_full_access(user):
             if delivery.delivery_partner_id != user.id:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,

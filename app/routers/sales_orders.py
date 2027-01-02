@@ -5,7 +5,7 @@ from sqlalchemy import or_
 from sqlalchemy import update as sa_update
 from sqlalchemy.orm import Session, joinedload, lazyload, selectinload
 
-from app.core import business_time, perf, scoping, workflow
+from app.core import business_time, partner_scope, perf, scoping, workflow
 from app.core.database import get_db
 from app.core.deps import require_entitlement, require_permission, require_unlocked_org
 from app.core.excel_import import ImportSummaryOut
@@ -93,6 +93,9 @@ def _owned(db: Session, order_id: str, org_id: str, user: User | None = None) ->
         db, user, record, "created_by", "salesperson_id", "assigned_delivery_partner_id",
         team_attributes=("salesperson_id",),
     ) if record is not None else False
+    if out_of_scope and user is not None and partner_scope.applies(db, user):
+        # An own-scope Delivery Partner also reaches the orders they deliver.
+        out_of_scope = not partner_scope.sees_order(db, user, record)
     if record is None or out_of_scope:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sales order not found")
     return record
@@ -663,6 +666,8 @@ def _filtered_orders(
             query = query.filter(order_day >= business_time.day_start(date_from, tz))
         if date_to:
             query = query.filter(order_day <= business_time.day_end(date_to, tz))
+    if partner_scope.applies(db, user):
+        return query.filter(partner_scope.order_condition(user))
     return scoping.owned_by(
         query, db, user,
         SalesOrder.created_by, SalesOrder.salesperson_id, SalesOrder.assigned_delivery_partner_id,
@@ -875,6 +880,9 @@ def create_order(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="customer_id is not a customer in your firm",
         )
+    # A Delivery Partner orders only for customers in his own list (checked here first so
+    # nothing else runs; order_service.place_order checks it again for every route).
+    order_service.check_customer_in_partner_list(db, user, customer)
 
     # Resolve fulfilment_method (takeaway -> pickup, home_delivery -> delivery)
     fulfilment_method = payload.fulfilment_method

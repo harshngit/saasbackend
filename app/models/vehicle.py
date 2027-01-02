@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, String, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -30,6 +30,11 @@ class Vehicle(Base):
     vehicle_number: Mapped[str] = mapped_column(String(30), nullable=False)
     vehicle_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
     capacity_kg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Optional descriptive fields (migration d4e5f6a7b8c0): the Add / Edit Vehicle form sends them.
+    make: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Who usually drives it. A delivery can still name anybody.
     default_driver_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
