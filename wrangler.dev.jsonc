@@ -25,7 +25,14 @@
   },
 
   // No "routes": dev is reached only at https://crm-saas-backend-dev.bsmart.workers.dev
-  // No "triggers": no keep-warm cron on dev (it sleeps; the first call after idle is a cold start).
+  // Keep-warm, same schedule and window as production (wrangler.jsonc): every 20 minutes,
+  // 03:00-14:59 UTC (08:30-20:29 IST). The shared scheduled() handler (worker/src/index.js)
+  // calls the dev container's /health. Outside the window dev sleeps after 30 min idle.
+  "triggers": {
+    "crons": [
+      "*/20 3-14 * * *"
+    ]
+  },
 
   // Plain vars, not secrets: set on every deploy, so they cannot be forgotten.
   // No MSG91 OTP vars: dev never sends OTP SMS. WhatsApp: see WHATSAPP_ENABLED below.

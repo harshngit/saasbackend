@@ -4,9 +4,11 @@
 import worker, { CrmSaasBackend } from "./index.js";
 
 export class CrmSaasBackendDev extends CrmSaasBackend {
-  // Dev sleeps sooner than production (30m): it has no keep-warm cron and little traffic,
-  // and a sleeping container costs nothing. The first call after idle is a cold start.
-  sleepAfter = "10m";
+  // Same as production: the keep-warm cron (wrangler.dev.jsonc, every 20 min, 03:00-14:59
+  // UTC) calls /health through the shared scheduled() handler, so 30m keeps dev awake in
+  // that window. Outside it, the first call after 30 idle minutes is a cold start.
+  // Env values are trimmed by the inherited CrmSaasBackend constructor (trimEnvValue).
+  sleepAfter = "30m";
 }
 
 export default worker;
