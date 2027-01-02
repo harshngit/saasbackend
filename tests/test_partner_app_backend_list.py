@@ -78,7 +78,12 @@ def test_delivery_amount_due_and_order_remaining_balance_agree_when_fully_invoic
 def test_partner_list_100_rows_query_count_is_flat(wa):
     f = _firm()
     partner = _partner(f)
+    # The customer belongs to the partner (assigned to him) and he takes the orders, so every
+    # order is in his own list (the ORDER_NOT_IN_YOUR_LIST rule, unchanged).
     cust = _customer(f)
+    with SessionLocal() as db:
+        db.get(Customer, cust).assigned_sales_officer_id = partner["id"]
+        db.commit()
     p = client.post("/products", json={"name": f"Item {uuid.uuid4().hex[:4]}", "pricing": {"selling_price": 10},
                                        "opening_stock": 1000}, headers=f["h"]).json()["id"]
 
@@ -87,7 +92,7 @@ def test_partner_list_100_rows_query_count_is_flat(wa):
             r = client.post("/orders", json={"customer_id": cust, "fulfilment_method": "delivery",
                                              "delivery_address": "x",
                                              "items": [{"product_id": p, "quantity": 1, "unit_price": 10}]},
-                            headers=f["h"])
+                            headers=partner["h"])
             assert r.status_code == 201, r.text
 
     make(5)
