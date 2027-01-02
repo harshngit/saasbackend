@@ -22,17 +22,19 @@ Partner has no collections approve right, so he cannot approve it.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.deps import require_permission, require_unlocked_org
-from app.models import ActivityLog, Customer, DeliveryCollection, User
+from app.models import ActivityLog, Customer, DeliveryCollection, IdempotencyKey, User
 from app.schemas.delivery import CustomerCollectionCreate, DeliveryCollectionOut
 from app.services import activity_service
 
@@ -48,9 +50,11 @@ AUDIT_ACTION = "collect_payment"
 
 
 class CollectCustomerOut(BaseModel):
-    """Only these five fields: no orders, addresses, emails, history or GST."""
+    """Only these six fields: no orders, addresses, emails, history or GST. `name` is the
+    customer (person) name as GET /deliveries gives it; the shop name is business_name."""
     id: str
     name: str
+    business_name: str | None = None
     phone: str | None = None
     area: str | None = None
     pending_amount: float
@@ -63,6 +67,44 @@ class CollectPaymentCreate(BaseModel):
     notes: str | None = Field(default=None, max_length=1000)
     payment_date: datetime | str | None = Field(default=None, description="Business day of the payment (default today)")
     payment_proof_url: str | None = Field(default=None, description="Proof photo URL or file_id (POST /files/upload)")
+    client_request_id: str | None = Field(
+        default=None, max_length=255,
+        description="Optional idempotency key (same as the Idempotency-Key header; the header wins)")
+
+
+IDEMPOTENCY_ENDPOINT = "POST /collect-payment/customers/{id}/collections"
+
+
+def _request_hash(customer_id: str, payload: "CollectPaymentCreate") -> str:
+    body = payload.model_dump(mode="json", exclude={"client_request_id"})
+    body["customer_id"] = customer_id
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _idempotent_replay(db: Session, user: User, key: str, request_hash: str):  # noqa: ANN202
+    """The collection an earlier request with this key made (same user, within 24 h), or None.
+    The same key with a different body: 409 IDEMPOTENCY_KEY_REUSED."""
+    row = (db.query(IdempotencyKey)
+           .filter(IdempotencyKey.user_id == user.id, IdempotencyKey.endpoint == IDEMPOTENCY_ENDPOINT,
+                   IdempotencyKey.idempotency_key == key)
+           .first())
+    if row is None:
+        return None
+    expires = row.expires_at if row.expires_at.tzinfo else row.expires_at.replace(tzinfo=timezone.utc)
+    if expires <= datetime.now(timezone.utc):
+        db.delete(row)
+        db.flush()
+        return None
+    if row.request_hash != request_hash:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+            "code": "IDEMPOTENCY_KEY_REUSED",
+            "message": "This key was already used for a different collection. Use a new key."})
+    coll = db.get(DeliveryCollection, row.response_body) if row.response_body else None
+    if coll is None or coll.organization_id != user.organization_id:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+            "code": "IDEMPOTENCY_IN_PROGRESS",
+            "message": "This collection is still being saved. Retry with the same key shortly."})
+    return coll
 
 
 def _org_id(user: User) -> str:
@@ -112,13 +154,13 @@ def search_customers(
         conditions.append(Customer.alternate_mobile_number.like(f"%{digits}%"))
     pending = _pending_sum(org_id)
     collectable = func.coalesce(Customer.outstanding_balance, 0.0) - pending
-    rows = (db.query(Customer.id, Customer.name, Customer.phone, Customer.city, collectable.label("left"))
+    rows = (db.query(Customer.id, Customer.name, Customer.business_name, Customer.phone, Customer.city, collectable.label("left"))
             .filter(Customer.organization_id == org_id, Customer.is_active.is_(True),
                     or_(*conditions), collectable > 0.009)
             .order_by(func.lower(Customer.name).asc(), Customer.id.asc())
             .limit(SEARCH_MAX_RESULTS)
             .all())
-    out = [CollectCustomerOut(id=r.id, name=r.name, phone=r.phone, area=r.city,
+    out = [CollectCustomerOut(id=r.id, name=r.name, business_name=r.business_name, phone=r.phone, area=r.city,
                               pending_amount=round(float(r.left or 0.0), 2)) for r in rows]
     activity_service.record(db, org_id, user, AUDIT_TYPE, "Collect Payment: customer search",
                             f"Searched {_mask_search(text)}; {len(out)} result(s)", action="search")
@@ -131,9 +173,11 @@ def search_customers(
 def record_collection(
     customer_id: str,
     payload: CollectPaymentCreate,
+    response: Response,
     user: User = Depends(_create),
     _unlocked: User = Depends(require_unlocked_org),
     db: Session = Depends(get_db),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=255),
 ) -> DeliveryCollection:
     """Record money collected from this customer. Saved as waiting for approval; it counts
     only once an Admin / Accountant approves it. 422 AMOUNT_OVER_PENDING when the amount is
@@ -145,6 +189,19 @@ def record_collection(
                 .with_for_update(of=Customer).populate_existing().first())
     if customer is None or not customer.is_active:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found in your organization")
+    # Idempotency (optional): a retry with the same key from the same user within 24 h gets
+    # the collection the first request made, with no second row. Checked with the customer
+    # row locked, so two retries at the same moment cannot both pass.
+    key = (idempotency_key or payload.client_request_id or "").strip() or None
+    request_hash = _request_hash(customer.id, payload) if key else None
+    if key:
+        earlier = _idempotent_replay(db, user, key, request_hash)
+        if earlier is not None:
+            from app.routers.deliveries import _collections_out
+            response.status_code = status.HTTP_200_OK
+            return _collections_out(db, [earlier])[0]
+        db.add(IdempotencyKey(organization_id=org_id, user_id=user.id, endpoint=IDEMPOTENCY_ENDPOINT,
+                              idempotency_key=key, request_hash=request_hash, state="in_progress"))
     waiting = round(float(
         db.query(func.coalesce(func.sum(DeliveryCollection.amount), 0.0))
         .filter(DeliveryCollection.organization_id == org_id, DeliveryCollection.customer_id == customer.id,
@@ -167,6 +224,13 @@ def record_collection(
         reference=payload.reference, notes=payload.notes, payment_date=payload.payment_date,
         payment_proof_url=payload.payment_proof_url, allocations=[], source="collect_payment")
     out = record_general_customer_collection(body, user=user, _unlocked=user, db=db)
+    if key:
+        row = (db.query(IdempotencyKey)
+               .filter(IdempotencyKey.user_id == user.id, IdempotencyKey.endpoint == IDEMPOTENCY_ENDPOINT,
+                       IdempotencyKey.idempotency_key == key)
+               .first())
+        if row is not None:
+            row.state, row.response_status, row.response_body = "completed", 201, out.id
     activity_service.record(db, org_id, user, AUDIT_TYPE, "Collect Payment: collection recorded",
                             f"{out.amount:.2f} recorded, waiting for approval",
                             entity_type="delivery_collection", entity_id=out.id, action=AUDIT_ACTION)

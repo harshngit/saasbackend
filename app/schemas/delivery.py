@@ -365,7 +365,12 @@ class DeliveryOut(BaseModel):
     delivered_total: float = 0
     pod: DeliveryPod = Field(default_factory=DeliveryPod)
     amount_due: float = Field(
-        default=0, description="Order total less what has been received against it")
+        default=0, description="Order total less what has been received against it (credit applied): "
+                               "what is left to collect for the whole order, including a part not invoiced yet")
+    order_remaining_balance: float = Field(
+        default=0, description="The order's remaining_balance as GET /orders/{id} and "
+                               "GET /dashboard/delivery-partner/orders show it (its invoices' due, credit applied). "
+                               "Equal to amount_due once the whole order is invoiced and nothing was returned")
     previous_pending_balance: float | None = Field(
         default=None, description="Customer previous pending balance prior to current order"
     )

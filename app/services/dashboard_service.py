@@ -911,13 +911,15 @@ def build_delivery_partner_dashboard(
     db: Session,
     org_id: str,
     user_id: str,
+    user=None,  # noqa: ANN001
 ) -> DeliveryPartnerDashboardOut:
-    total_company_orders = (
-        db.query(func.count(SalesOrder.id))
-        .filter(SalesOrder.organization_id == org_id)
-        .scalar()
-        or 0
-    )
+    # total_company_orders counts what GET /dashboard/delivery-partner/orders lists: for an
+    # own-scope partner only the orders in his own list (partner_scope).
+    from app.core import partner_scope
+    count_q = db.query(func.count(SalesOrder.id)).filter(SalesOrder.organization_id == org_id)
+    if user is not None and partner_scope.applies(db, user):
+        count_q = count_q.filter(partner_scope.order_condition(user))
+    total_company_orders = count_q.scalar() or 0
 
     my_assigned_deliveries = (
         db.query(func.count(SalesOrder.id))
@@ -973,8 +975,18 @@ def list_delivery_partner_company_orders(
     search: str | None = None,
     sort_by: str | None = None,
     sort_order: str | None = None,
+    options: tuple = (),
+    user=None,  # noqa: ANN001
 ) -> PaginatedResponse[SalesOrder]:
     query = db.query(SalesOrder).filter(SalesOrder.organization_id == org_id)
+    if options:
+        query = query.options(*options)
+    # An own-scope Delivery Partner sees only the orders in his own list: the rule of
+    # ORDER_NOT_IN_YOUR_LIST (partner_scope). Admins, owners, Accountants and Admin Access
+    # are exempt there, so here too. Applied before the count, so total/pages match the rows.
+    from app.core import partner_scope
+    if user is not None and partner_scope.applies(db, user):
+        query = query.filter(partner_scope.order_condition(user))
 
     if status_filter:
         mapped = workflow.LEGACY_ORDER_STATUS.get(status_filter)

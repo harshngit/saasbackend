@@ -103,6 +103,12 @@ class CustomerRef(BaseModel):
     name: str | None = None
 
 
+class DeliveryCustomerRef(CustomerRef):
+    """open_deliveries[].customer: `name` is the customer (person) name exactly as GET
+    /deliveries gives it, the shop name is in business_name."""
+    business_name: str | None = None
+
+
 class OrderRef(BaseModel):
     id: str
     order_number: str | None = None
@@ -189,7 +195,7 @@ class AssignedDeliveryRow(BaseModel):
     id: str
     delivery_number: str | None = None
     order: OrderRef | None = None
-    customer: CustomerRef | None = None
+    customer: DeliveryCustomerRef | None = None
     scheduled_at: datetime | None = None
     payment_type: str = Field(
         description="prepaid when the order's invoices are settled, else cod")

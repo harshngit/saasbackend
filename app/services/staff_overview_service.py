@@ -41,6 +41,7 @@ from app.schemas.staff_overview import (
     AttendanceToday,
     CurrentLocation,
     CustomerRef,
+    DeliveryCustomerRef,
     DeliveryPerformancePoint,
     DeliveryRef,
     DeliverySummary,
@@ -993,7 +994,8 @@ def build_my_delivery_dashboard(
             id=r.id,
             delivery_number=r.delivery_note_number,
             order=_order_ref(order),
-            customer=_customer_ref_from(r.customer_id, r.business_name, r.name),
+            customer=(DeliveryCustomerRef(id=r.customer_id, name=r.name, business_name=r.business_name)
+                      if r.customer_id else None),
             scheduled_at=r.scheduled_date or r.created_at,
             payment_type=_payment_type(order, open_paid, open_credit, r.customer_id),
             amount_due=_amount_due(order, open_paid, open_credit, r.customer_id),

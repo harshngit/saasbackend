@@ -4,7 +4,7 @@ import time
 
 # Python prints only WARNING and above until logging is configured, so without this the
 # INFO lines (push / email / reminder status, "N accepted") never reach the container logs.
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(levelname)s [%(name)s] %(message)s")
+logging.basicConfig(level=(os.getenv("LOG_LEVEL") or "INFO").strip() or "INFO", format="%(levelname)s [%(name)s] %(message)s")
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse

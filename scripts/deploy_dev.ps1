@@ -7,7 +7,8 @@
 #   2. refuses unless wrangler.dev.jsonc exists, parses it as JSON (comments stripped) and
 #      requires its "name" to be exactly crm-saas-backend-dev (and never crm-saas-backend,
 #      bsmart-backend or bsmart-backend-dev), plus the dev entry file, dev class, no routes,
-#      no cron, no "env" sections, no MSG91 OTP / push configuration (WhatsApp: allowed vars only);
+#      no cron except the approved keep-warm (triggers.crons exactly ["*/20 3-14 * * *"], the
+#      production schedule), no "env" sections, no MSG91 OTP / push configuration (WhatsApp: allowed vars only);
 #   3. runs "npx wrangler whoami", prints the account and the worker name, and waits for
 #      you to type DEV.
 # Every wrangler command passes -c wrangler.dev.jsonc. The config path is fixed: the script
@@ -55,6 +56,9 @@ $DevMain = "worker/src/dev.js"
 $DevUrl = "https://crm-saas-backend-dev.bsmart.workers.dev"
 $DevBranch = "dev"
 $Config = "wrangler.dev.jsonc"
+# The ONE trigger dev may have: production's keep-warm schedule (wrangler.jsonc), approved for
+# dev in commit 5de72d1. Anything else under "triggers" stops every mode.
+$ApprovedDevCrons = @("*/20 3-14 * * *")
 $ProtectedWorkers = @("crm-saas-backend", "bsmart-backend", "bsmart-backend-dev")
 # A dev DATABASE_URL's username must equal $env:DEV_DB_USERNAME exactly (set in the shell;
 # not secret, but kept out of the repo). Same rule as scripts/dev_db_guard.py.
@@ -175,6 +179,20 @@ function Get-DevConfig {
     return $cfg
 }
 
+function Assert-DevTriggers($Triggers) {
+    # Only the approved keep-warm cron: a "triggers" object with exactly one key, "crons",
+    # whose list is exactly $ApprovedDevCrons. Any other trigger type, schedule, extra or
+    # missing entry stops.
+    $keys = @($Triggers.PSObject.Properties.Name)
+    if ($keys.Count -ne 1 -or $keys[0] -cne "crons") { throw "$Config has triggers other than the approved keep-warm cron ($($keys -join ', ')). Stopping." }
+    $crons = @($Triggers.crons | ForEach-Object { [string]$_ })
+    if ($crons.Count -ne $ApprovedDevCrons.Count) { throw "$Config has $($crons.Count) cron(s); only the approved keep-warm '$($ApprovedDevCrons -join ', ')' is allowed. Stopping." }
+    for ($i = 0; $i -lt $crons.Count; $i++) {
+        if ($crons[$i] -cne $ApprovedDevCrons[$i]) { throw "$Config has cron '$($crons[$i])'; only the approved keep-warm '$($ApprovedDevCrons -join ', ')' is allowed. Stopping." }
+    }
+    Write-Host "Dev keep-warm cron present: $($ApprovedDevCrons -join ', ') UTC"
+}
+
 function Assert-DevConfigObject($cfg) {
     # Every check works on the parsed config only; comments in the file never matter.
     # The worker name, as wrangler reads it.
@@ -186,7 +204,7 @@ function Assert-DevConfigObject($cfg) {
     if (Has-Property $cfg "env") { throw "$Config has an 'env' section (it could change the worker name). Stopping." }
     if ($cfg.main -ne $DevMain) { throw "$Config main is '$($cfg.main)', expected '$DevMain'. Stopping." }
     if ((Has-Property $cfg "routes") -or (Has-Property $cfg "route")) { throw "$Config has routes; dev uses only its workers.dev URL. Stopping." }
-    if (Has-Property $cfg "triggers") { throw "$Config has triggers (cron); dev has no keep-warm. Stopping." }
+    if (Has-Property $cfg "triggers") { Assert-DevTriggers $cfg.triggers }
     if ($cfg.keep_vars -eq $true) { throw "$Config has keep_vars true; dev must set exactly its own vars. Stopping." }
 
     foreach ($c in @($cfg.containers)) {

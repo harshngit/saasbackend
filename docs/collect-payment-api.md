@@ -38,7 +38,8 @@ Response `200`:
 [
   {
     "id": "6d83897e-0000-0000-0000-000000000001",
-    "name": "Ramesh Kirana",
+    "name": "Ramesh Patil",
+    "business_name": "Ramesh Kirana",
     "phone": "+91XXXXXX1234",
     "area": "Kothrud",
     "pending_amount": 1500.0
@@ -49,12 +50,13 @@ Response `200`:
 | Field | Meaning |
 |---|---|
 | `id` | The customer id, used to record a collection |
-| `name` | The customer's name |
+| `name` | The customer (person) name, exactly as `GET /deliveries` gives `customer.name` |
+| `business_name` | The shop name (null when none is stored). Show it as the title when present |
 | `phone` | The phone number as stored |
 | `area` | The customer's city |
 | `pending_amount` | What can still be collected: the customer's outstanding balance, less collections already waiting for approval |
 
-Nothing else is returned: no orders, addresses, emails, history or GST.
+Only these six fields are returned: no orders, addresses, emails, history or GST.
 
 Errors:
 
@@ -74,9 +76,23 @@ Errors:
   "reference": "UPI ref or cheque no.",
   "notes": "Collected at the shop",
   "payment_date": "2026-12-31",
-  "payment_proof_url": "<file_id from POST /files/upload>"
+  "payment_proof_url": "<file_id from POST /files/upload>",
+  "client_request_id": "optional; same as the Idempotency-Key header"
 }
 ```
+
+Idempotency (recommended for the app): send an `Idempotency-Key` header (or
+`client_request_id` in the body; the header wins), a new random value per collection, and
+the SAME value on every retry of that collection (timeout, lost network).
+
+- The same key from the same user within 24 hours returns the collection the first request
+  saved: `200` with the same `id`, and no second row. The first save answers `201`.
+- A different key creates a new collection. Without a key nothing changes (each save is new).
+- The same key with a different body (another amount, mode, customer ...): `409
+  {"detail": {"code": "IDEMPOTENCY_KEY_REUSED"}}`, nothing saved. `409
+  IDEMPOTENCY_IN_PROGRESS` if the first request with that key is still being saved: retry.
+- Keys are per user: two partners may use the same value. No migration: stored in the
+  existing `idempotency_keys` table.
 
 Only `amount` is required:
 - `payment_mode` defaults to `cash`. The allowed values are `cash`, `upi`, `cheque`, `bank_transfer` and `card`.
@@ -179,3 +195,33 @@ Web (Admin or Accountant): these collections appear in the existing collections 
 - **Approved** Collect Payment money is allocated to the customer's invoices, oldest first. It shows on the order's bill as "Paid so far", and the Balance Due is the total minus it. The Balance Due is never more than the order screen shows as owed, after the customer's unused credit.
 - **Waiting** Collect Payment money counts in the `COLLECTION_PENDING_APPROVAL` check for the part allocated to this order's invoices. This applies to both the manual Send Bill (409) and the automatic bill at delivery confirm (skipped, with a `skipped` bill row).
 - Money that goes to an older invoice of the customer never blocks a newer order's bill. Another customer's money never blocks either.
+
+## Amounts in the partner app (which figure to collect)
+
+- `GET /dashboard/delivery-partner/orders` rows now carry the same money fields as
+  `GET /orders/{id}`: `paid_amount`, `remaining_balance` (= `remaining_amount`),
+  `previous_balance`, `total_due`, `unreconciled_collection_amount`, `payment_status`. Before,
+  they were all 0 / null (the list returned the bare order). This list is the partner's amount
+  source; the partner still gets 403 on `GET /orders/{id}` (unchanged).
+- A delivery's `amount_due` (`GET /deliveries`, `GET /deliveries/by-id/{id}`) is computed on
+  every read, never stored, so it never goes stale: the order total less the approved money
+  on its invoices, with the customer's unused credit applied. New field
+  `order_remaining_balance` on the delivery is the order's `remaining_balance` as above.
+  They are equal once the whole order is invoiced and nothing was returned; `amount_due` is
+  larger only while part of the order is not invoiced yet (it still counts that part).
+- What the partner collects for an order: `remaining_balance` of the list row (with
+  `previous_balance` / `total_due` if he also collects the older balance). Money waiting for
+  approval is never taken off; `unreconciled_collection_amount` shows it.
+
+## WhatsApp history for a Delivery Partner
+
+`GET /dashboard/delivery-partner/orders/{order_id or order_number}/whatsapp`
+
+- Delivery Partners only (`403 DELIVERY_PARTNER_ONLY` for other roles, who keep
+  `GET /orders/{id}/whatsapp`). Only orders in the partner's own list:
+  `403 ORDER_NOT_IN_YOUR_LIST` otherwise (the same rule as planning a delivery); `404` when
+  the order does not exist in the firm.
+- Response: `{"order_id", "order_number", "available", "unavailable_reason", "messages": [...]}`,
+  newest first. Each message: `id, kind (invoice | receipt | bill), trigger (auto | manual),
+  status (queued | sent | failed | skipped), error, to_phone (masked), document_name,
+  payment_id, invoice_id, delivery_id, created_at, sent_at`. No document links, no tokens.
