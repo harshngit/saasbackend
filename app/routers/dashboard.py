@@ -182,7 +182,7 @@ def delivery_partner_dashboard(
 ) -> DeliveryPartnerDashboardOut:
     """Delivery partner dashboard KPIs: company-wide total orders and partner-assigned deliveries."""
     org_id = _org_id(user)
-    return dashboard_service.build_delivery_partner_dashboard(db, org_id, user.id)
+    return dashboard_service.build_delivery_partner_dashboard(db, org_id, user.id, user=user)
 
 
 from app.schemas.pagination import PaginatedResponse
@@ -209,7 +209,9 @@ def list_delivery_partner_company_orders(
     user: User = Depends(_view),
     db: Session = Depends(get_db),
 ) -> PaginatedResponse[SalesOrder]:
-    """Read-only company-wide orders list for the authenticated delivery partner. Each row
+    """Orders list for the delivery partner app: an own-scope partner sees only the orders in
+    his own list (the ORDER_NOT_IN_YOUR_LIST rule); Admins, Accountants and Admin Access see
+    the firm's orders. Each row
     carries the same money fields as GET /orders/{id} (paid_amount, remaining_balance,
     remaining_amount, previous_balance, total_due, unreconciled_collection_amount,
     payment_status), built in batch for the page -- the partner app's amount source."""
@@ -227,6 +229,7 @@ def list_delivery_partner_company_orders(
         sort_by=sort_by,
         sort_order=sort_order,
         options=_ORDER_LIST_LOADING,
+        user=user,
     )
     ctx = _order_context(db, page_out.items)
     page_out.items = [_order_out(db, o, ctx=ctx) for o in page_out.items]
